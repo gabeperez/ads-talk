@@ -185,7 +185,7 @@ export function OverviewPage() {
         <section className="studio-surface p-7">
           <h2 className="font-display text-xl font-medium">No channel data ingested yet</h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-            Connect Meta Ads, GA4, TikTok Business MCP, Google Ads, LinkedIn, or X Ads, or drop a
+            Connect Meta, Google Ads, GA4, TikTok, LinkedIn, or YouTube, or drop a
             CSV export (UTF-8 or Japanese Shift-JIS) to populate your live marketing ledger.
           </p>
           <div className="mt-5 flex flex-wrap gap-3">

@@ -13,9 +13,10 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
 
+// "CSV" marks channels that import from report exports until their API access is live.
 const CHANNELS = [
-  { group: "Paid Advertising", items: ["Meta Ads (FB & IG)", "Google Ads", "TikTok Ads", "LinkedIn Ads", "X Ads"] },
-  { group: "Organic Social", items: ["Instagram Organic", "Facebook Pages", "TikTok Display", "LinkedIn Pages", "YouTube Analytics"] },
+  { group: "Paid Advertising", items: ["Meta Ads (FB & IG)", "Google Ads", "TikTok Ads", "LinkedIn Ads", "X Ads (CSV)"] },
+  { group: "Organic Social", items: ["Instagram", "Facebook Pages", "YouTube", "TikTok organic (CSV)", "LinkedIn Pages (CSV)"] },
   { group: "Web, Revenue & Drops", items: ["Google Analytics 4", "CSV Upload (UTF-8 & Shift-JIS)", "Email Report Worker", "Windsor.ai Bridge"] },
 ];
 
@@ -122,7 +123,7 @@ export function LandingPage() {
                     Data Layer
                   </dt>
                   <dd className="mt-1 font-mono-num text-sm font-medium">
-                    11+ channels + CSV/Email
+                    9 live APIs + CSV/Email
                   </dd>
                 </div>
                 <div>
@@ -217,7 +218,7 @@ export function LandingPage() {
                 <div className="flex gap-3">
                   <Funnel size={26} style={{ color: "var(--accent-orange)" }} className="shrink-0" aria-hidden="true" />
                   <div>
-                    <h3 className="font-display text-lg font-medium">Zero-hallucination semantic layer</h3>
+                    <h3 className="font-display text-lg font-medium">Numbers from verified queries</h3>
                     <p className="mt-1 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
                       Every ROAS, MER, CPA, and Hook Rate widget compiles against verified SQL
                       definitions with explicit attribution windows and an Inspect Query toggle.
@@ -275,7 +276,7 @@ export function LandingPage() {
               Every paid, organic, and offline signal in one schema
             </h2>
             <p className="mt-2 text-sm md:text-base" style={{ color: "var(--ink-secondary)" }}>
-              Connect APIs via OAuth, Agency System User tokens, TikTok official PKCE MCP, or forward daily CSV reports (UTF-8 and Japanese Shift-JIS) to a rotatable workspace email address.
+              Sign in with each platform, use an agency System User token, or forward daily CSV reports (UTF-8 and Japanese Shift-JIS) to a rotatable workspace email address.
             </p>
           </div>
           <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-3">

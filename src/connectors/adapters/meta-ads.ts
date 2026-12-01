@@ -90,6 +90,18 @@ export const metaAdsAdapter: ChannelAdapter = {
       : undefined;
     const cache = new Map<string, string>();
 
+    // Spend is reported in the ad account's currency, which can differ from the workspace's.
+    let currency = typeof ctx.connection.metadata.currency === "string" ? ctx.connection.metadata.currency : "";
+    if (!currency) {
+      const acct = await fetchJson<{ currency?: string }>("Meta", `${META_GRAPH_BASE}/${actId}?fields=currency`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      currency = acct.currency || ctx.currency;
+      await ctx.wdb.updateById("connections", ctx.connection.id, {
+        metadata_json: JSON.stringify({ ...ctx.connection.metadata, currency }),
+      });
+    }
+
     // 1. Campaign catalog (names, status, budgets) so paused/archived state is current.
     const campaigns = await metaGetAll<MetaCampaignRow>(
       `${META_GRAPH_BASE}/${actId}/campaigns?fields=id,name,objective,effective_status,daily_budget&limit=200`,
@@ -104,7 +116,7 @@ export const metaAdsAdapter: ChannelAdapter = {
           accountId,
           externalId: c.id,
           name: c.name,
-          currency: ctx.currency,
+          currency,
           status: c.effective_status,
           objective: c.objective ?? null,
           dailyBudget: c.daily_budget ? Number(c.daily_budget) / 100 : null,
@@ -153,7 +165,7 @@ export const metaAdsAdapter: ChannelAdapter = {
         const extCmp = row.campaign_id || "unknown";
         const cmpId = await upsertCampaign(
           ctx.wdb,
-          { channel: "meta_ads", accountId, externalId: extCmp, name: row.campaign_name || extCmp, currency: ctx.currency },
+          { channel: "meta_ads", accountId, externalId: extCmp, name: row.campaign_name || extCmp, currency },
           cache,
         );
         const adgId = row.adset_id
@@ -182,7 +194,7 @@ export const metaAdsAdapter: ChannelAdapter = {
           adGroupId: adgId,
           creativeId,
           attributionWindow: "meta_account_default",
-          currency: ctx.currency,
+          currency,
           spend: Number(row.spend || 0),
           impressions: Number(row.impressions || 0),
           reach: Number(row.reach || 0),
@@ -280,6 +292,10 @@ export const metaAdsAdapter: ChannelAdapter = {
     }
     const breakdownsUpserted = await upsertBreakdowns(ctx.wdb, breakdowns);
 
-    return { rowsUpserted, creativesMirrored, breakdownsUpserted };
+    const note =
+      currency !== ctx.currency
+        ? `Ad account reports in ${currency}; workspace currency is ${ctx.currency}. Totals are not converted.`
+        : undefined;
+    return { rowsUpserted, creativesMirrored, breakdownsUpserted, note };
   },
 };
