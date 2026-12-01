@@ -1,10 +1,15 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { NonRetryableError } from "cloudflare:workflows";
 import { MissingCredentialsError, syncConnection, UnsupportedChannelError } from "../connectors/platform-sync.ts";
 import { PlatformAuthError } from "../connectors/http.ts";
 import type { EnvBindings } from "../core/types.ts";
 import { WorkspaceDB } from "../core/workspace-db.ts";
 import { getVault } from "./auth.ts";
+
+export function isPermanentSyncError(err: unknown): boolean {
+  return (
+    err instanceof PlatformAuthError || err instanceof UnsupportedChannelError || err instanceof MissingCredentialsError
+  );
+}
 
 export interface SyncWorkflowParams {
   workspaceId: string;
@@ -26,11 +31,19 @@ export class SyncWorkflow extends WorkflowEntrypoint<EnvBindings, SyncWorkflowPa
       await wdb.updateById("sync_runs", p.syncRunId, { status: "running" });
     });
 
+    // Permanent failures (expired token, unsupported channel) are returned as a value rather
+    // than thrown: a thrown NonRetryableError ends the instance before any later step runs,
+    // which would leave the sync run stuck at "running". Transient errors are thrown so
+    // Cloudflare retries them with backoff.
+    type Outcome =
+      | { ok: true; rowsUpserted: number; creativesMirrored: number }
+      | { ok: false; error: string };
+    let outcome: Outcome;
     try {
-      const result = await step.do(
+      outcome = await step.do(
         "sync connection",
         { retries: { limit: 4, delay: "2 minutes", backoff: "exponential" }, timeout: "10 minutes" },
-        async () => {
+        async (): Promise<Outcome> => {
           try {
             const r = await syncConnection({
               wdb,
@@ -41,38 +54,28 @@ export class SyncWorkflow extends WorkflowEntrypoint<EnvBindings, SyncWorkflowPa
               startDate: p.startDate,
               endDate: p.endDate,
             });
-            return { rowsUpserted: r.rowsUpserted, creativesMirrored: r.creativesMirrored };
+            return { ok: true, rowsUpserted: r.rowsUpserted, creativesMirrored: r.creativesMirrored };
           } catch (err) {
-            if (
-              err instanceof PlatformAuthError ||
-              err instanceof UnsupportedChannelError ||
-              err instanceof MissingCredentialsError
-            ) {
-              throw new NonRetryableError(err.message, err.name);
+            if (isPermanentSyncError(err)) {
+              return { ok: false, error: err instanceof Error ? err.message : String(err) };
             }
             throw err;
           }
         },
       );
-
-      await step.do("mark succeeded", async () => {
-        await wdb.updateById("sync_runs", p.syncRunId, {
-          status: "succeeded",
-          rows_upserted: result.rowsUpserted,
-          finished_at: new Date().toISOString(),
-        });
-      });
-      return result;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await step.do("mark failed", async () => {
-        await wdb.updateById("sync_runs", p.syncRunId, {
-          status: "failed",
-          error: message.slice(0, 500),
-          finished_at: new Date().toISOString(),
-        });
-      });
-      throw err;
+      // Retries exhausted on a transient error.
+      outcome = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+
+    await step.do(outcome.ok ? "mark succeeded" : "mark failed", async () => {
+      await wdb.updateById("sync_runs", p.syncRunId, {
+        status: outcome.ok ? "succeeded" : "failed",
+        rows_upserted: outcome.ok ? outcome.rowsUpserted : 0,
+        error: outcome.ok ? null : outcome.error.slice(0, 500),
+        finished_at: new Date().toISOString(),
+      });
+    });
+    return outcome;
   }
 }

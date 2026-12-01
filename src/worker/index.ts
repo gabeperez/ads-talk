@@ -1060,7 +1060,17 @@ app.get("/api/w/:wsId/connections", async (c) => {
        WHERE r2.workspace_id = r.workspace_id AND r2.connection_id = r.connection_id
      )`,
   );
-  const runByConn = new Map(latestRuns.map((r) => [r.connection_id, r]));
+  // A run still "queued"/"running" after 30 minutes was lost (e.g. the instance was evicted);
+  // report it as failed so the UI does not keep the Sync button disabled forever.
+  const staleBefore = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  const runByConn = new Map(
+    latestRuns.map((r) => [
+      r.connection_id,
+      (r.status === "queued" || r.status === "running") && r.created_at < staleBefore
+        ? { ...r, status: "failed", error: "Sync did not finish. Try again." }
+        : r,
+    ]),
+  );
   return c.json({
     connections: rows.map((r) => ({
       ...r,
