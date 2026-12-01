@@ -1,12 +1,15 @@
 import {
   ArrowsClockwise,
+  CheckSquare,
   Copy,
   Key,
   PlugsConnected,
   ShieldCheck,
+  SignIn,
   Trash,
   UploadSimple,
   UserPlus,
+  X,
 } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { useOutletContext, useSearchParams } from "react-router-dom";
@@ -42,6 +45,22 @@ interface PendingInviteItem {
   expires_at: string;
 }
 
+interface OAuthProviderStatus {
+  id: "meta" | "google" | "tiktok" | "linkedin" | "x";
+  label: string;
+  channels: string[];
+  channelSummary: string;
+  configured: boolean;
+  callbackUrl: string;
+}
+
+interface DiscoveredOAuthAccount {
+  channel: string;
+  accountId: string;
+  accountName: string;
+  subtitle?: string;
+}
+
 export function SettingsPage() {
   const { workspace, refreshWorkspaces } = useOutletContext<WorkspaceOutletContext>();
   const [params, setParams] = useSearchParams();
@@ -53,6 +72,15 @@ export function SettingsPage() {
 
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
   const [catalog, setCatalog] = useState<ConnectorCatalogEntry[]>([]);
+  const [oauthProviders, setOauthProviders] = useState<OAuthProviderStatus[]>([]);
+  const [oauthStarting, setOauthStarting] = useState<string | null>(null);
+  const [pendingPick, setPendingPick] = useState<{
+    pendingId: string;
+    provider: string;
+    accounts: DiscoveredOAuthAccount[];
+  } | null>(null);
+  const [selectedKeys, setSelectedKeys] = useState<Record<string, boolean>>({});
+  const [confirmingPick, setConfirmingPick] = useState(false);
   const [members, setMembers] = useState<MemberItem[]>([]);
   const [invites, setInvites] = useState<PendingInviteItem[]>([]);
   const [byokKeys, setByokKeys] = useState<Array<{ id: string; provider: string; label: string; key_hint: string }>>([]);
@@ -99,11 +127,12 @@ export function SettingsPage() {
 
   const loadAll = async () => {
     try {
-      const [cfg, connRes, memRes, byokRes, mcpRes, guardRes] = await Promise.all([
+      const [cfg, connRes, provRes, memRes, byokRes, mcpRes, guardRes] = await Promise.all([
         apiFetch<{ mcpEndpoint: string; ingestEmailDomain: string }>("/api/config"),
         apiFetch<{ connections: ConnectionItem[]; catalog: ConnectorCatalogEntry[] }>(
           `/api/w/${workspace.id}/connections`,
         ),
+        apiFetch<{ providers: OAuthProviderStatus[] }>(`/api/w/${workspace.id}/oauth/providers`),
         apiFetch<{ members: MemberItem[]; pendingInvites: PendingInviteItem[] }>(
           `/api/w/${workspace.id}/members`,
         ),
@@ -121,6 +150,7 @@ export function SettingsPage() {
       setIngestDomain(cfg.ingestEmailDomain);
       setConnections(connRes.connections);
       setCatalog(connRes.catalog);
+      setOauthProviders(provRes.providers);
       setMembers(memRes.members);
       setInvites(memRes.pendingInvites);
       setByokKeys(byokRes.keys);
@@ -139,6 +169,87 @@ export function SettingsPage() {
   useEffect(() => {
     void loadAll();
   }, [workspace.id]);
+
+  // Handle OAuth callback query params (?oauth_pick=... or ?oauth_error=...)
+  useEffect(() => {
+    const pickId = params.get("oauth_pick");
+    const oauthErr = params.get("oauth_error");
+    if (oauthErr) {
+      setError(`Platform OAuth error: ${oauthErr}`);
+      setParams({ tab: "connections" }, { replace: true });
+      return;
+    }
+    if (!pickId) return;
+    void (async () => {
+      try {
+        const res = await apiFetch<{
+          pendingId: string;
+          provider: string;
+          accounts: DiscoveredOAuthAccount[];
+        }>(`/api/w/${workspace.id}/oauth/pending/${encodeURIComponent(pickId)}`);
+        setPendingPick(res);
+        const initial: Record<string, boolean> = {};
+        for (const a of res.accounts) {
+          initial[`${a.channel}:${a.accountId}`] = true;
+        }
+        setSelectedKeys(initial);
+      } catch (err) {
+        setError(err instanceof ApiError ? err.message : "Could not load discovered accounts");
+        setParams({ tab: "connections" }, { replace: true });
+      }
+    })();
+  }, [params, workspace.id]);
+
+  const handleStartOAuth = async (providerId: OAuthProviderStatus["id"]) => {
+    setError(null);
+    setOauthStarting(providerId);
+    try {
+      const res = await apiFetch<{ authorizeUrl: string }>(
+        `/api/w/${workspace.id}/oauth/${providerId}/start`,
+        { method: "POST" },
+      );
+      window.location.href = res.authorizeUrl;
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : `Could not start ${providerId} sign-in`);
+      setOauthStarting(null);
+    }
+  };
+
+  const handleConfirmOAuthPick = async () => {
+    if (!pendingPick) return;
+    const chosen = pendingPick.accounts.filter(
+      (a) => selectedKeys[`${a.channel}:${a.accountId}`],
+    );
+    if (chosen.length === 0) {
+      setError("Select at least one account to connect.");
+      return;
+    }
+    setConfirmingPick(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ connectedCount: number }>(
+        `/api/w/${workspace.id}/oauth/pending/${encodeURIComponent(pendingPick.pendingId)}/confirm`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            selected: chosen.map((c) => ({
+              channel: c.channel,
+              accountId: c.accountId,
+              accountName: c.accountName,
+            })),
+          }),
+        },
+      );
+      setPendingPick(null);
+      setParams({ tab: "connections" }, { replace: true });
+      setNotice(`Connected ${res.connectedCount} account(s) via ${pendingPick.provider.toUpperCase()} OAuth.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to save selected accounts");
+    } finally {
+      setConfirmingPick(false);
+    }
+  };
 
   const run = async (msg: string, fn: () => Promise<unknown>) => {
     setError(null);
@@ -211,9 +322,59 @@ export function SettingsPage() {
         </div>
       )}
 
-      {/* TAB 1: CONNECTIONS, ALL 13 CATALOG & CSV/EMAIL DROP */}
+      {/* TAB 1: CONNECTIONS, 1-CLICK OAUTH, ALL 13 CATALOG & CSV/EMAIL DROP */}
       {activeTab === "connections" && (
         <div className="space-y-6">
+          {/* 1-Click OAuth Connect Bar */}
+          <section className="studio-surface p-5">
+            <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-end">
+              <div>
+                <h2 className="font-display text-lg font-medium">One-Click Platform Sign-In</h2>
+                <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Sign in directly with Meta, Google, TikTok, LinkedIn, or X and pick your ad accounts, pages, and analytics properties automatically. No manual tokens or IDs needed.
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              {oauthProviders.map((prov) => (
+                <div
+                  key={prov.id}
+                  className="studio-sunken flex flex-col justify-between gap-3 rounded-lg p-3.5"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold">{prov.label}</span>
+                      <span
+                        className="font-mono-num text-[11px]"
+                        style={{
+                          color: prov.configured ? "var(--brand-teal)" : "var(--ink-secondary)",
+                        }}
+                      >
+                        {prov.configured ? "Ready" : "App key needed"}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                      {prov.channelSummary}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!prov.configured || oauthStarting === prov.id}
+                    onClick={() => void handleStartOAuth(prov.id)}
+                    className={prov.configured ? "btn-teal w-full text-xs" : "btn-secondary w-full text-xs"}
+                  >
+                    <SignIn size={15} aria-hidden="true" />
+                    {oauthStarting === prov.id
+                      ? "Redirecting..."
+                      : prov.configured
+                        ? `Continue with ${prov.label}`
+                        : `Configure ${prov.label} App`}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <form
               onSubmit={(e) => {
@@ -238,7 +399,7 @@ export function SettingsPage() {
               }}
               className="studio-surface space-y-4 p-5"
             >
-              <h2 className="font-display text-lg font-medium">Connect Channel Account</h2>
+              <h2 className="font-display text-lg font-medium">Manual Token / System User (Advanced)</h2>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="conn-channel" className="mb-1 block text-xs font-semibold">Channel (13 Supported)</label>
@@ -800,6 +961,115 @@ export function SettingsPage() {
             </div>
             <button type="submit" className="btn-primary w-full">Save Guardrail Policy</button>
           </form>
+        </div>
+      )}
+
+      {/* OAuth Discovered Account Picker Modal */}
+      {pendingPick && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Select accounts to connect"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => {
+            setPendingPick(null);
+            setParams({ tab: "connections" }, { replace: true });
+          }}
+        >
+          <div
+            className="studio-surface max-h-[85vh] w-full max-w-lg space-y-4 overflow-y-auto p-6"
+            style={{ boxShadow: "var(--overlay-shadow)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-xl font-medium">
+                  Select {pendingPick.provider.toUpperCase()} Accounts
+                </h2>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Choose which ad accounts, pages, or analytics properties to connect to{" "}
+                  <strong>{workspace.name}</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close account picker"
+                onClick={() => {
+                  setPendingPick(null);
+                  setParams({ tab: "connections" }, { replace: true });
+                }}
+                className="btn-secondary min-h-[44px] w-[44px] p-0"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            {pendingPick.accounts.length === 0 ? (
+              <p className="studio-sunken p-4 text-sm" style={{ color: "var(--ink-secondary)" }}>
+                No ad accounts, pages, or properties were returned for this login. Confirm your user has access to at least one account and try again.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {pendingPick.accounts.map((acc) => {
+                  const key = `${acc.channel}:${acc.accountId}`;
+                  const checked = Boolean(selectedKeys[key]);
+                  return (
+                    <label
+                      key={key}
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border p-3"
+                      style={{
+                        borderColor: checked ? "var(--brand-teal)" : "var(--border-subtle)",
+                        backgroundColor: checked ? "var(--brand-teal-tint)" : "var(--bg-surface)",
+                      }}
+                    >
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setSelectedKeys((prev) => ({ ...prev, [key]: e.target.checked }))
+                          }
+                          className="h-4 w-4 accent-[var(--brand-teal)]"
+                        />
+                        <div>
+                          <p className="text-sm font-semibold">{acc.accountName}</p>
+                          <p className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
+                            {acc.subtitle || acc.channel} · {acc.accountId}
+                          </p>
+                        </div>
+                      </div>
+                      <CheckSquare
+                        size={18}
+                        aria-hidden="true"
+                        style={{ color: checked ? "var(--brand-teal)" : "var(--ink-secondary)" }}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingPick(null);
+                  setParams({ tab: "connections" }, { replace: true });
+                }}
+                className="btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirmingPick || pendingPick.accounts.length === 0}
+                onClick={() => void handleConfirmOAuthPick()}
+                className="btn-primary"
+              >
+                {confirmingPick ? "Connecting..." : "Connect Selected Accounts"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

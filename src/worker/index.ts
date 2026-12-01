@@ -46,6 +46,13 @@ import {
   handleOAuthToken,
   handleProtectedResourceMetadata,
 } from "./mcp-server.ts";
+import {
+  getOAuthProvidersStatus,
+  handleConfirmPendingOAuthSelection,
+  handleGetPendingOAuthSelection,
+  handlePlatformOAuthCallback,
+  handlePlatformOAuthStart,
+} from "./platform-oauth.ts";
 import { WorkspaceAgent } from "./workspace-agent.ts";
 
 export { WorkspaceAgent };
@@ -604,8 +611,19 @@ app.delete("/api/w/:wsId/members/:targetUserId", async (c) => {
 });
 
 // ---------------------------------------------------------------------------
-// 6. Connections, OAuth Token Vault, Sync & CSV Ingestion
+// 6. Connections, 1-Click Platform OAuth, Token Vault, Sync & CSV Ingestion
 // ---------------------------------------------------------------------------
+app.get("/api/oauth/:provider/callback", handlePlatformOAuthCallback);
+
+app.get("/api/w/:wsId/oauth/providers", async (c) => {
+  await openWorkspaceForUser(c, c.req.param("wsId"));
+  return c.json({ providers: getOAuthProvidersStatus(c.env, getBaseUrl(c)) });
+});
+
+app.post("/api/w/:wsId/oauth/:provider/start", handlePlatformOAuthStart);
+app.get("/api/w/:wsId/oauth/pending/:pendingId", handleGetPendingOAuthSelection);
+app.post("/api/w/:wsId/oauth/pending/:pendingId/confirm", handleConfirmPendingOAuthSelection);
+
 app.get("/api/w/:wsId/connections", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   const rows = await wdb.all<{

@@ -42,6 +42,8 @@ export default defineConfig({
       MASTER_KEK_VERSION: bindings.text("v1"),
       MASTER_KEK_V1: bindings.secret(),
       SESSION_SECRET: bindings.secret(),
+      GOOGLE_CLIENT_ID: bindings.secret(),
+      GOOGLE_CLIENT_SECRET: bindings.secret(),
     },
     exports: {
       WorkspaceAgent: exports.durableObject({
