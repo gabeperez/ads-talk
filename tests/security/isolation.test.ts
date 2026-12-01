@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { compileCampaignPayload } from "../../src/connectors/campaign-executor.ts";
 import { decodeCsvBytes, parseCsvText } from "../../src/connectors/csv-ingester.ts";
 import { EnvelopeVault, hashPassword, verifyPassword } from "../../src/core/crypto.ts";
 import { composeDashboardFromPrompt, DashboardSpecSchema } from "../../src/core/dashboard-spec.ts";
@@ -181,7 +180,7 @@ describe("Campaign Guardrails, PAUSED-First Compilers & Semantic Math", () => {
     dailyBudget: 150,
     currency: "USD",
     startDate: "2026-12-01",
-    targeting: { geos: ["US", "JP"], ageMin: 21, ageMax: 50, placements: ["reels"], audienceType: "broad" },
+    targeting: { geos: ["US", "JP"], ageMin: 21, ageMax: 50, placements: ["automatic"], audienceType: "broad" },
     creatives: [
       {
         creativeId: "crt_01",
@@ -189,8 +188,10 @@ describe("Campaign Guardrails, PAUSED-First Compilers & Semantic Math", () => {
         primaryText: "Unified paid and organic creative proofing.",
         cta: "Learn More",
         destinationUrl: "https://ads.gabe.social",
+        imageR2Key: "workspaces/ws_client_a/creatives/crt_01.jpg",
       },
     ],
+    meta: { pageId: "1234567890", pixelId: "9876543210" },
     utmParams: {
       utm_source: "meta",
       utm_medium: "paid_social",
@@ -218,12 +219,8 @@ describe("Campaign Guardrails, PAUSED-First Compilers & Semantic Math", () => {
     expect(diff.initialPlatformStatus).toBe("PAUSED");
     expect(diff.creatives[0]!.finalUrlWithUtms).toContain("utm_campaign=q4_reels_ugc");
 
-    const metaCompiled = compileCampaignPayload(validSpec);
-    expect(metaCompiled.initialStatus).toBe("PAUSED");
-    expect(metaCompiled.body.status).toBe("PAUSED");
-
-    const tiktokCompiled = compileCampaignPayload({ ...validSpec, channel: "tiktok_ads" });
-    expect(tiktokCompiled.body.operation_status).toBe("DISABLE");
+    expect(diff.launchable).toBe(true);
+    expect(buildApprovalDiff({ ...validSpec, channel: "tiktok_ads" }).launchable).toBe(false);
   });
 
   it("computes deterministic semantic KPIs and parses CSVs cleanly", () => {

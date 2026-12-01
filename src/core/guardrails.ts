@@ -1,46 +1,186 @@
 import { z } from "zod";
 import type { GuardrailCheckResult, GuardrailPolicy } from "./types.ts";
 
-// Unified platform-agnostic Campaign Spec DSL.
-// LLMs fill this clean schema; deterministic backend compilers translate to Meta/TikTok/Google/LinkedIn/X.
-export const CampaignSpecSchema = z.object({
-  title: z.string().min(3).max(120),
-  channel: z.enum(["meta_ads", "tiktok_ads", "google_ads", "linkedin_ads", "x_ads"]),
-  accountId: z.string().min(1),
-  objective: z.enum(["conversions", "leads", "traffic", "awareness", "app_installs"]),
-  dailyBudget: z.number().positive(),
-  previousDailyBudget: z.number().nonnegative().optional(),
-  currency: z.string().length(3).default("USD"),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  targeting: z.object({
-    geos: z.array(z.string().min(2)).min(1),
-    ageMin: z.number().int().min(18).max(65).default(18),
-    ageMax: z.number().int().min(18).max(65).default(65),
-    placements: z.array(z.string()).default(["automatic"]),
-    audienceType: z.enum(["broad", "lookalike", "retargeting", "interest"]).default("broad"),
-    notes: z.string().optional(),
-  }),
-  creatives: z
-    .array(
-      z.object({
-        creativeId: z.string().min(1),
-        headline: z.string().min(2).max(120),
-        primaryText: z.string().min(2).max(1000),
-        cta: z.string().default("Learn More"),
-        destinationUrl: z.string().url(),
-      }),
-    )
-    .min(1),
-  utmParams: z.object({
-    utm_source: z.string().min(1),
-    utm_medium: z.string().min(1),
-    utm_campaign: z.string().min(1),
-    utm_content: z.string().min(1),
-  }),
-  executionMode: z.enum(["official_mcp", "direct_api"]).default("official_mcp"),
-  rationale: z.string().min(5).max(1000),
+// Channels where an approval really creates objects on the ad account. Every other
+// channel can be drafted and reviewed, but approval is refused (see campaign-executor.ts).
+export const LAUNCHABLE_CHANNELS = ["meta_ads"] as const;
+
+export function isLaunchableChannel(channel: string): boolean {
+  return (LAUNCHABLE_CHANNELS as readonly string[]).includes(channel);
+}
+
+// Meta call_to_action.type values offered for website link ads.
+export const META_CTA_TYPES = [
+  "LEARN_MORE",
+  "SHOP_NOW",
+  "SIGN_UP",
+  "SUBSCRIBE",
+  "DOWNLOAD",
+  "GET_OFFER",
+  "GET_QUOTE",
+  "ORDER_NOW",
+  "APPLY_NOW",
+  "BOOK_NOW",
+  "CONTACT_US",
+  "BUY_NOW",
+  "WATCH_MORE",
+  "GET_STARTED",
+] as const;
+export type MetaCtaType = (typeof META_CTA_TYPES)[number];
+
+// "Learn More" / "learn_more" / "LEARN_MORE" all map to LEARN_MORE; anything else is null.
+export function toMetaCtaType(cta: string): MetaCtaType | null {
+  const norm = cta.trim().toUpperCase().replace(/[\s-]+/g, "_");
+  return (META_CTA_TYPES as readonly string[]).includes(norm) ? (norm as MetaCtaType) : null;
+}
+
+// Standard pixel events usable as promoted_object.custom_event_type.
+export const META_CUSTOM_EVENT_TYPES = [
+  "PURCHASE",
+  "LEAD",
+  "COMPLETE_REGISTRATION",
+  "ADD_TO_CART",
+  "INITIATED_CHECKOUT",
+  "CONTENT_VIEW",
+  "SEARCH",
+  "CONTACT",
+  "SUBMIT_APPLICATION",
+  "SUBSCRIBE",
+  "START_TRIAL",
+] as const;
+
+export const META_SPECIAL_AD_CATEGORIES = [
+  "FINANCIAL_PRODUCTS_SERVICES",
+  "CREDIT",
+  "EMPLOYMENT",
+  "HOUSING",
+  "ISSUES_ELECTIONS_POLITICS",
+  "ONLINE_GAMBLING_AND_GAMING",
+] as const;
+
+// Objectives that optimize for a pixel event and therefore need a promoted_object.
+export function metaObjectiveNeedsPixel(objective: string): boolean {
+  return objective === "conversions" || objective === "leads";
+}
+
+const MetaLaunchSchema = z.object({
+  // Facebook Page the ads run as (object_story_spec.page_id).
+  pageId: z.string().regex(/^\d+$/, "Meta Page ID must be numeric"),
+  // Required for conversions and leads objectives.
+  pixelId: z.string().regex(/^\d+$/, "Meta Pixel ID must be numeric").optional(),
+  // Defaults to PURCHASE for conversions and LEAD for leads.
+  customEventType: z.enum(META_CUSTOM_EVENT_TYPES).optional(),
+  specialAdCategories: z.array(z.enum(META_SPECIAL_AD_CATEGORIES)).default([]),
+  // false (0) keeps the approved age and geo targeting as hard limits. true (1) lets Meta expand
+  // the audience; Meta then fixes age_max at 65 and only accepts age_min between 18 and 25.
+  advantageAudience: z.boolean().default(false),
 });
+
+// Unified platform-agnostic Campaign Spec DSL.
+// LLMs fill this clean schema; deterministic backend compilers translate it for each platform.
+export const CampaignSpecSchema = z
+  .object({
+    title: z.string().min(3).max(120),
+    channel: z.enum(["meta_ads", "tiktok_ads", "google_ads", "linkedin_ads", "x_ads"]),
+    accountId: z.string().min(1),
+    objective: z.enum(["conversions", "leads", "traffic", "awareness", "app_installs"]),
+    dailyBudget: z.number().positive(),
+    previousDailyBudget: z.number().nonnegative().optional(),
+    currency: z.string().length(3).default("USD"),
+    startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    targeting: z.object({
+      geos: z.array(z.string().min(2)).min(1),
+      ageMin: z.number().int().min(18).max(65).default(18),
+      ageMax: z.number().int().min(18).max(65).default(65),
+      placements: z.array(z.string()).default(["automatic"]),
+      audienceType: z.enum(["broad", "lookalike", "retargeting", "interest"]).default("broad"),
+      notes: z.string().optional(),
+    }),
+    creatives: z
+      .array(
+        z.object({
+          creativeId: z.string().min(1),
+          headline: z.string().min(2).max(120),
+          primaryText: z.string().min(2).max(1000),
+          cta: z.string().default("Learn More"),
+          destinationUrl: z.string().url(),
+          // R2 key of an image uploaded in Ads Talk (POST /creatives/upload). Required for Meta launches.
+          imageR2Key: z.string().min(1).optional(),
+        }),
+      )
+      .min(1),
+    utmParams: z.object({
+      utm_source: z.string().min(1),
+      utm_medium: z.string().min(1),
+      utm_campaign: z.string().min(1),
+      utm_content: z.string().min(1),
+    }),
+    executionMode: z.enum(["official_mcp", "direct_api"]).default("official_mcp"),
+    // Meta-only launch settings. Required when channel is meta_ads.
+    meta: MetaLaunchSchema.optional(),
+    rationale: z.string().min(5).max(1000),
+  })
+  .superRefine((spec, ctx) => {
+    if (spec.channel !== "meta_ads") return;
+    if (spec.objective === "app_installs") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["objective"],
+        message: "app_installs is not supported for Meta launches yet. Use conversions, leads, traffic or awareness.",
+      });
+    }
+    if (!spec.meta) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["meta"],
+        message: "Meta launches need meta.pageId (the Facebook Page the ads run as).",
+      });
+    } else if (metaObjectiveNeedsPixel(spec.objective) && !spec.meta.pixelId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["meta", "pixelId"],
+        message: `Meta ${spec.objective} campaigns optimize for a website event and need meta.pixelId.`,
+      });
+    }
+    if (spec.meta?.advantageAudience && spec.targeting.ageMin > 25) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targeting", "ageMin"],
+        message: "With Advantage+ audience on, Meta only accepts a minimum age between 18 and 25.",
+      });
+    }
+    if (spec.targeting.audienceType !== "broad") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targeting", "audienceType"],
+        message: "Meta launches currently support broad targeting only (countries and age range).",
+      });
+    }
+    if (spec.targeting.placements.some((p) => p !== "automatic")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targeting", "placements"],
+        message: "Meta launches currently use automatic placements only.",
+      });
+    }
+    spec.creatives.forEach((c, i) => {
+      if (!c.imageR2Key) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["creatives", i, "imageR2Key"],
+          message: "Meta launches need an image uploaded in Ads Talk for every creative (imageR2Key).",
+        });
+      }
+      if (!toMetaCtaType(c.cta)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["creatives", i, "cta"],
+          message: `CTA "${c.cta}" is not a supported Meta call to action. Use one of: ${META_CTA_TYPES.join(", ")}.`,
+        });
+      }
+    });
+  });
 
 export type CampaignSpec = z.infer<typeof CampaignSpecSchema>;
 
@@ -91,7 +231,11 @@ export function evaluateGuardrails(spec: CampaignSpec, policy: GuardrailPolicy):
     }
   }
 
-  if (policy.allowed_account_ids.length > 0 && !policy.allowed_account_ids.includes(spec.accountId)) {
+  const normAccount = (id: string) => id.trim().replace(/^act_/, "");
+  if (
+    policy.allowed_account_ids.length > 0 &&
+    !policy.allowed_account_ids.map(normAccount).includes(normAccount(spec.accountId))
+  ) {
     violations.push(`Ad account ${spec.accountId} is not on this workspace's allowed-account list.`);
   }
 
@@ -117,9 +261,9 @@ export function evaluateGuardrails(spec: CampaignSpec, policy: GuardrailPolicy):
     warnings.push("Daily budget is above 80% of the workspace daily ceiling.");
   }
 
-  if (spec.channel === "x_ads" || spec.channel === "linkedin_ads") {
+  if (!isLaunchableChannel(spec.channel)) {
     warnings.push(
-      `${spec.channel} uses direct API execution; confirm your platform write-tier approval is active before activating.`,
+      `Launching on ${spec.channel} is not available yet. This plan can be reviewed, but approving it will not create anything on the ad account.`,
     );
   }
 
@@ -141,12 +285,10 @@ export function buildApprovalDiff(spec: CampaignSpec) {
     requiresSecondConfirmToActivate: true,
     channel: spec.channel,
     accountId: spec.accountId,
-    executionPath:
-      spec.channel === "meta_ads"
-        ? "Official Meta Ads MCP (mcp.facebook.com/ads) with Marketing API fallback"
-        : spec.channel === "tiktok_ads"
-          ? "Official TikTok for Business MCP (tt-ads-mcp-layer) with Business API fallback"
-          : `Direct ${spec.channel} API adapter`,
+    launchable: isLaunchableChannel(spec.channel),
+    executionPath: isLaunchableChannel(spec.channel)
+      ? "Meta Marketing API: campaign created PAUSED, then ad set, creatives and ads"
+      : `Draft only: launching on ${spec.channel} is not available yet`,
     budget: {
       daily: spec.dailyBudget,
       previousDaily: spec.previousDailyBudget ?? null,
@@ -158,10 +300,12 @@ export function buildApprovalDiff(spec: CampaignSpec) {
       endDate: spec.endDate ?? "Ongoing (until paused)",
     },
     targeting: spec.targeting,
+    meta: spec.meta ?? null,
     creatives: spec.creatives.map((c) => ({
       creativeId: c.creativeId,
       headline: c.headline,
       cta: c.cta,
+      imageR2Key: c.imageR2Key ?? null,
       finalUrlWithUtms: buildEnforcedUtmUrl(c.destinationUrl, spec.utmParams),
     })),
     rationale: spec.rationale,
