@@ -112,3 +112,61 @@ describe("migration splitting", () => {
     expect(stmts).toEqual(["CREATE TABLE a (x INT)", "ALTER TABLE a ADD COLUMN y INT"]);
   });
 });
+
+describe("FX conversion", () => {
+  it("converts each day at that day's rate and keeps native figures", async () => {
+    const { convertToWorkspaceCurrency } = await import("../../src/connectors/fx.ts");
+    const rates: Record<string, number> = { "2026-11-01": 0.0067, "2026-11-02": 0.0068 };
+    const loader = async () => (date: string) => rates[date] ?? null;
+    const { rows, unconverted } = await convertToWorkspaceCurrency(
+      [
+        { date: "2026-11-01", currency: "JPY", spend: 10000, revenue: 30000 },
+        { date: "2026-11-02", currency: "JPY", spend: 10000, revenue: 0 },
+        { date: "2026-11-02", currency: "USD", spend: 50, revenue: 0 },
+      ],
+      "USD",
+      loader,
+    );
+    expect(unconverted).toEqual([]);
+    const jpy1 = rows.find((r) => r.date === "2026-11-01")!;
+    expect(jpy1.currency).toBe("USD");
+    expect(jpy1.spend).toBeCloseTo(67);
+    expect(jpy1.revenue).toBeCloseTo(201);
+    expect(jpy1.nativeSpend).toBe(10000);
+    expect(jpy1.nativeCurrency).toBe("JPY");
+    const usd = rows.find((r) => r.nativeCurrency === "USD")!;
+    expect(usd.spend).toBe(50);
+    expect(usd.fxRate).toBe(1);
+  });
+
+  it("keeps rows in native currency and reports it when no rate is available", async () => {
+    const { convertToWorkspaceCurrency } = await import("../../src/connectors/fx.ts");
+    const failing = async () => {
+      throw new Error("offline");
+    };
+    const { rows, unconverted } = await convertToWorkspaceCurrency(
+      [{ date: "2026-11-01", currency: "JPY", spend: 1000 }],
+      "USD",
+      failing,
+    );
+    expect(unconverted).toEqual(["JPY"]);
+    expect(rows[0]!.currency).toBe("JPY");
+    expect(rows[0]!.spend).toBe(1000);
+  });
+
+  it("falls back to the latest earlier rate for days without a published rate", async () => {
+    const { loadDailyRates } = await import("../../src/connectors/fx.ts");
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify([
+          { date: "2026-11-20", base: "JPY", quote: "USD", rate: 0.0066 },
+          { date: "2026-11-23", base: "JPY", quote: "USD", rate: 0.0067 },
+        ]),
+        { status: 200 },
+      )) as typeof fetch;
+    const lookup = await loadDailyRates("JPY", "USD", "2026-11-21", "2026-11-23");
+    expect(lookup("2026-11-21")).toBe(0.0066);
+    expect(lookup("2026-11-23")).toBe(0.0067);
+    expect(lookup("2026-11-01")).toBeNull();
+  });
+});

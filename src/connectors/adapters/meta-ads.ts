@@ -207,7 +207,9 @@ export const metaAdsAdapter: ChannelAdapter = {
         });
       }
     }
-    const rowsUpserted = await upsertMetrics(ctx.wdb, metrics);
+    const unconverted = new Set<string>();
+    const fxOpts = { onUnconverted: (c: string[]) => c.forEach((x) => unconverted.add(x)) };
+    const rowsUpserted = await upsertMetrics(ctx.wdb, metrics, fxOpts);
     await ctx.archive("insights", raw);
 
     // 3. Creative details and thumbnails for ads that do not have one mirrored yet.
@@ -287,14 +289,15 @@ export const metaAdsAdapter: ChannelAdapter = {
           frequency: Number(r.frequency || 0),
           conversions,
           revenue,
+          currency,
         });
       }
     }
-    const breakdownsUpserted = await upsertBreakdowns(ctx.wdb, breakdowns);
+    const breakdownsUpserted = await upsertBreakdowns(ctx.wdb, breakdowns, fxOpts);
 
     const note =
-      currency !== ctx.currency
-        ? `Ad account reports in ${currency}; workspace currency is ${ctx.currency}. Totals are not converted.`
+      unconverted.size > 0
+        ? `No exchange rate for ${[...unconverted].join(", ")}; those amounts are stored unconverted.`
         : undefined;
     return { rowsUpserted, creativesMirrored, breakdownsUpserted, note };
   },

@@ -1,6 +1,7 @@
 import { createId, sha256Hex } from "../core/crypto.ts";
 import type { ChannelId } from "../core/types.ts";
 import type { WorkspaceDB } from "../core/workspace-db.ts";
+import { convertToWorkspaceCurrency, type loadDailyRates } from "./fx.ts";
 
 // Persistence helpers shared by every channel adapter. All writes are idempotent:
 // re-running a sync for the same window updates rows in place.
@@ -31,9 +32,18 @@ export interface MetricInput {
   organicSaves?: number;
   sessions?: number;
   frequency?: number;
+  // Set by upsertMetrics after FX conversion; adapters leave these empty.
+  nativeCurrency?: string;
+  nativeSpend?: number;
+  nativeRevenue?: number;
+  fxRate?: number;
 }
 
 const METRIC_UPDATE_COLS = [
+  "native_currency",
+  "native_spend",
+  "native_revenue",
+  "fx_rate",
   "currency",
   "spend",
   "impressions",
@@ -96,6 +106,10 @@ export function toMetricRow(m: MetricInput): Record<string, unknown> {
     organic_saves: Math.round(num(m.organicSaves)),
     sessions: Math.round(num(m.sessions)),
     frequency: num(m.frequency),
+    native_currency: m.nativeCurrency ?? m.currency,
+    native_spend: m.nativeSpend ?? num(m.spend),
+    native_revenue: m.nativeRevenue ?? num(m.revenue),
+    fx_rate: m.fxRate ?? 1,
   };
 }
 
@@ -133,9 +147,23 @@ export function mergeMetricInputs(inputs: MetricInput[]): MetricInput[] {
   return [...byKey.values()];
 }
 
-export async function upsertMetrics(wdb: WorkspaceDB, inputs: MetricInput[]): Promise<number> {
+export interface UpsertOptions {
+  // Called with currencies that could not be converted (rows kept in native currency).
+  onUnconverted?: (currencies: string[]) => void;
+  rateLoader?: typeof loadDailyRates;
+}
+
+// Converts money to the workspace currency at each day's rate, then upserts.
+export async function upsertMetrics(wdb: WorkspaceDB, inputs: MetricInput[], opts: UpsertOptions = {}): Promise<number> {
+  if (inputs.length === 0) return 0;
   const merged = mergeMetricInputs(inputs);
-  return wdb.upsertRows("daily_metrics", merged.map(toMetricRow), ["row_key"], METRIC_UPDATE_COLS);
+  const ws = await wdb.getWorkspace();
+  const { rows, unconverted } = await convertToWorkspaceCurrency(merged, ws.currency, opts.rateLoader);
+  if (unconverted.length > 0) {
+    opts.onUnconverted?.(unconverted);
+    console.warn(JSON.stringify({ level: "warn", message: "fx conversion unavailable", currencies: unconverted }));
+  }
+  return wdb.upsertRows("daily_metrics", rows.map(toMetricRow), ["row_key"], METRIC_UPDATE_COLS);
 }
 
 export interface BreakdownInput {
@@ -150,11 +178,25 @@ export interface BreakdownInput {
   conversions?: number;
   revenue?: number;
   frequency?: number;
+  // Currency the platform reported money in; defaults to the workspace currency.
+  currency?: string;
 }
 
-export async function upsertBreakdowns(wdb: WorkspaceDB, inputs: BreakdownInput[]): Promise<number> {
+export async function upsertBreakdowns(
+  wdb: WorkspaceDB,
+  inputs: BreakdownInput[],
+  opts: UpsertOptions = {},
+): Promise<number> {
+  if (inputs.length === 0) return 0;
+  const ws = await wdb.getWorkspace();
+  const converted = await convertToWorkspaceCurrency(
+    inputs.map((b) => ({ ...b, currency: b.currency ?? ws.currency })),
+    ws.currency,
+    opts.rateLoader,
+  );
+  if (converted.unconverted.length > 0) opts.onUnconverted?.(converted.unconverted);
   const byKey = new Map<string, Record<string, unknown>>();
-  for (const b of inputs) {
+  for (const b of converted.rows) {
     const rowKey = [b.date, b.channel, b.accountId, b.dimensionType, b.dimensionValue].join("|");
     const prev = byKey.get(rowKey);
     if (prev) {
@@ -177,9 +219,13 @@ export async function upsertBreakdowns(wdb: WorkspaceDB, inputs: BreakdownInput[
       conversions: num(b.conversions),
       revenue: num(b.revenue),
       frequency: num(b.frequency),
+      native_currency: b.nativeCurrency,
+      fx_rate: b.fxRate,
     });
   }
   return wdb.upsertRows("audience_breakdowns", [...byKey.values()], ["row_key"], [
+    "native_currency",
+    "fx_rate",
     "spend",
     "impressions",
     "clicks",
