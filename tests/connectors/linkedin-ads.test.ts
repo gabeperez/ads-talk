@@ -61,6 +61,8 @@ describe("LinkedIn Ads adapter", () => {
       startDate: "2026-10-01",
       endDate: "2026-11-05",
     });
+    // Same currency as the account, so no FX request is made.
+    wdb.currency = "EUR";
     await linkedinAdsAdapter.sync(ctx);
 
     for (const c of calls) {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { youtubeAdapter, YT_CHANNEL_DAILY_WINDOW, YT_VIDEO_LIFETIME_WINDOW } from "../../src/connectors/adapters/youtube.ts";
+import { youtubeAdapter, YT_VIDEO_LIFETIME_WINDOW } from "../../src/connectors/adapters/youtube.ts";
 import { PlatformAuthError } from "../../src/connectors/http.ts";
 import { imageResponse, installFetch, json, makeCtx } from "./fake-ctx.ts";
 
@@ -57,7 +57,7 @@ function routes() {
 }
 
 describe("YouTube adapter", () => {
-  it("requests channel==MINE daily metrics and maps rows to organic metrics", async () => {
+  it("stores per-video lifetime metrics only, so channel views are not counted twice", async () => {
     const calls = installFetch(routes());
     const { ctx, wdb } = makeCtx({
       channel: "youtube_organic",
@@ -67,12 +67,7 @@ describe("YouTube adapter", () => {
     });
     const result = await youtubeAdapter.sync(ctx);
 
-    const report = new URL(calls.find((c) => c.url.includes("/v2/reports"))!.url);
-    expect(report.searchParams.get("ids")).toBe("channel==MINE");
-    expect(report.searchParams.get("startDate")).toBe("2026-11-01");
-    expect(report.searchParams.get("endDate")).toBe("2026-11-02");
-    expect(report.searchParams.get("dimensions")).toBe("day");
-    expect(report.searchParams.get("metrics")).toBe("views,likes,comments,shares");
+    expect(calls.some((c) => c.url.includes("/v2/reports"))).toBe(false);
     expect(calls[0]!.headers.authorization).toBe("Bearer tok_123");
 
     const videos = new URL(calls.find((c) => c.url.includes("/youtube/v3/videos"))!.url);
@@ -80,8 +75,7 @@ describe("YouTube adapter", () => {
     expect(videos.searchParams.get("part")).toBe("snippet,statistics");
 
     const rows = wdb.tables.daily_metrics!;
-    const day1 = rows.find((r) => r.date === "2026-11-01" && r.attribution_window === YT_CHANNEL_DAILY_WINDOW)!;
-    expect(day1).toMatchObject({ impressions: 1200, organic_likes: 40, organic_comments: 5, organic_shares: 3, source_type: "organic" });
+    expect(rows.every((r) => r.attribution_window === YT_VIDEO_LIFETIME_WINDOW)).toBe(true);
 
     const video = rows.find((r) => r.attribution_window === YT_VIDEO_LIFETIME_WINDOW)!;
     expect(video).toMatchObject({ date: "2026-10-20", impressions: 5000, organic_likes: 120, organic_comments: 14 });
@@ -90,7 +84,7 @@ describe("YouTube adapter", () => {
     const creative = wdb.tables.creative_assets![0]!;
     expect(creative).toMatchObject({ external_id: "vid1", media_type: "video", title: "Launch video" });
     expect(creative.r2_thumb_key).toMatch(/creatives\/yt_vid1_/);
-    expect(result).toEqual({ rowsUpserted: 3, creativesMirrored: 1 });
+    expect(result).toEqual({ rowsUpserted: 1, creativesMirrored: 1 });
   });
 
   it("surfaces an invalid token as PlatformAuthError", async () => {

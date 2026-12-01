@@ -2,8 +2,7 @@ import { fetchJson } from "../http.ts";
 import { type MetricInput, mirrorThumbnail, upsertCreative, upsertMetrics } from "../store.ts";
 import type { AdapterContext, AdapterResult, ChannelAdapter } from "./types.ts";
 
-// YouTube Analytics API v2 (channel daily totals) plus YouTube Data API v3 (recent uploads
-// with lifetime statistics and thumbnails).
+// YouTube Data API v3: recent uploads with lifetime statistics and thumbnails.
 // Docs: developers.google.com/youtube/analytics/reference/reports/query
 //       developers.google.com/youtube/v3/docs/videos/list
 export const YT_ANALYTICS_BASE = "https://youtubeanalytics.googleapis.com/v2";
@@ -14,10 +13,9 @@ const MAX_THUMBNAILS_PER_RUN = 20;
 // Most recent uploads refreshed per run. videos.list accepts up to 50 ids per call.
 const RECENT_VIDEOS = 50;
 
-// Daily channel totals have no creative dimension. Per-video rows are lifetime totals on
-// the publish date (same convention as meta-organic). Both live in daily_metrics, so the
-// distinct windows let queries pick one view and avoid double counting.
-export const YT_CHANNEL_DAILY_WINDOW = "youtube_channel_daily";
+// Per-video rows are lifetime totals on the publish date (same convention as meta-organic).
+// Channel-level daily totals are not stored: summed with per-video rows they would count
+// the same views twice in every dashboard total.
 export const YT_VIDEO_LIFETIME_WINDOW = "lifetime_to_date";
 
 interface AnalyticsReport {
@@ -70,31 +68,7 @@ export const youtubeAdapter: ChannelAdapter = {
     const accountId = ctx.connection.accountId;
     const metrics: MetricInput[] = [];
 
-    // 1. Daily channel totals. channel==MINE resolves to the channel the token belongs to.
-    const dailyUrl = new URL(`${YT_ANALYTICS_BASE}/reports`);
-    dailyUrl.searchParams.set("ids", "channel==MINE");
-    dailyUrl.searchParams.set("startDate", ctx.startDate);
-    dailyUrl.searchParams.set("endDate", ctx.endDate);
-    dailyUrl.searchParams.set("metrics", "views,likes,comments,shares");
-    dailyUrl.searchParams.set("dimensions", "day");
-    dailyUrl.searchParams.set("sort", "day");
-    const daily = await fetchJson<AnalyticsReport>(PLATFORM, dailyUrl.toString(), { headers });
-    for (const r of reportRows(daily)) {
-      metrics.push({
-        date: String(r.day),
-        channel: "youtube_organic",
-        sourceType: "organic",
-        accountId,
-        attributionWindow: YT_CHANNEL_DAILY_WINDOW,
-        currency: ctx.currency,
-        impressions: Number(r.views) || 0,
-        organicLikes: Number(r.likes) || 0,
-        organicComments: Number(r.comments) || 0,
-        organicShares: Number(r.shares) || 0,
-      });
-    }
-
-    // 2. Recent uploads: uploads playlist -> video ids -> lifetime statistics + thumbnails.
+    // Recent uploads: uploads playlist -> video ids -> lifetime statistics + thumbnails.
     const channels = await fetchJson<{
       items?: Array<{ id: string; contentDetails?: { relatedPlaylists?: { uploads?: string } } }>;
     }>(PLATFORM, `${YT_DATA_BASE}/channels?part=contentDetails&mine=true`, { headers });
@@ -103,7 +77,7 @@ export const youtubeAdapter: ChannelAdapter = {
       channels.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
 
     let creativesMirrored = 0;
-    const raw: unknown[] = [daily, channels];
+    const raw: unknown[] = [channels];
     if (uploads) {
       const playlistUrl = new URL(`${YT_DATA_BASE}/playlistItems`);
       playlistUrl.searchParams.set("part", "contentDetails");

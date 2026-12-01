@@ -9,6 +9,12 @@ type Row = Record<string, unknown>;
 export class FakeWdb {
   readonly workspaceId = "ws_test";
   tables: Record<string, Row[]> = {};
+  // Workspace currency for FX conversion; tests that need conversion set it explicitly.
+  currency = "USD";
+
+  async getWorkspace() {
+    return { id: this.workspaceId, currency: this.currency, wrapped_dek: "", kek_version: "v1" };
+  }
 
   private rows(table: string): Row[] {
     this.tables[table] ??= [];

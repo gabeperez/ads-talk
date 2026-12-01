@@ -157,9 +157,9 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
       "https://www.googleapis.com/auth/yt-analytics.readonly",
       "https://www.googleapis.com/auth/youtube.readonly",
     ];
-    if (c.env.GOOGLE_ADS_DEVELOPER_TOKEN) {
-      scopes.push("https://www.googleapis.com/auth/adwords");
-    }
+    // Google retired developer tokens on 2026-09-09; Ads access needs only this scope plus
+    // API access approved for the Cloud project.
+    scopes.push("https://www.googleapis.com/auth/adwords");
     url.searchParams.set("scope", scopes.join(" "));
     authorizeUrl = url.toString();
   } else if (provider === "tiktok") {
