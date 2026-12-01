@@ -258,12 +258,14 @@ export const MCP_TOOLS: Array<ToolDef<z.ZodType>> = [
     name: "draft_campaign",
     title: "Draft campaign plan",
     description:
-      "Draft a validated cross-channel campaign plan checked against workspace budget caps, naming rules, and UTMs. It always lands in the Approval Queue and never spends live budget. Requires the draft permission.",
+      "Draft a campaign plan checked against workspace budget caps, naming rules, and UTMs. It lands in the Approval Queue and never spends budget: a person must approve it in Ads Talk. Only meta_ads plans can be launched; other channels are saved as reviewable drafts. Meta plans need spec.meta.pageId, an image per creative (creatives[].imageR2Key from an uploaded creative), and spec.meta.pixelId plus customEventType for conversion or lead objectives. Requires the draft permission.",
     schema: z.object({
       workspaceId: WORKSPACE_ID,
       spec: z
         .record(z.string(), z.unknown())
-        .describe("Unified CampaignSpec object (title, channel, accountId, objective, dailyBudget, dates, targeting, creatives)"),
+        .describe(
+          "CampaignSpec: title, channel, accountId, objective, dailyBudget, currency, dates, targeting, creatives[] (headline, primaryText, cta, destinationUrl, imageR2Key), utmParams, and for meta_ads a meta object (pageId, pixelId, customEventType, specialAdCategories, advantageAudience)",
+        ),
     }),
     annotations: { ...DRAFT_WRITE, title: "Draft campaign plan" },
     run: async (ctx, a) => {
@@ -304,7 +306,7 @@ export const MCP_TOOLS: Array<ToolDef<z.ZodType>> = [
         guardrails,
         approvalUrl: `${ctx.baseUrl}/w/${a.workspaceId}/approvals?plan=${planId}`,
         nextStep: guardrails.passed
-          ? "Open the approvalUrl in Ads Talk and click 'Approve & Create PAUSED' to stage it in the ad account."
+          ? "Open the approvalUrl in Ads Talk. A person reviews it and creates it PAUSED on Meta, then activates it in a separate step."
           : "Resolve guardrail violations before queuing for approval.",
       };
     },
@@ -320,15 +322,26 @@ export const MCP_TOOLS: Array<ToolDef<z.ZodType>> = [
       const wdb = await openWorkspace(ctx, a.workspaceId);
       wdb.requireRole("editor");
       wdb.requireMcpWriteDraft();
-      const plan = await wdb.first<{ id: string; status: string; guardrail_report_json: string }>(
-        `SELECT id, status, guardrail_report_json FROM campaign_plans WHERE workspace_id = ? AND id = ?`,
+      const plan = await wdb.first<{ id: string; status: string; spec_json: string }>(
+        `SELECT id, status, spec_json FROM campaign_plans WHERE workspace_id = ? AND id = ?`,
         a.planId,
       );
       if (!plan) throw new ToolInputError("Plan not found in this workspace");
-      const guard = JSON.parse(plan.guardrail_report_json) as { passed: boolean; violations: string[] };
+      // Only drafts move into the queue. A plan that is launching, live, or finished keeps its
+      // status so the approval page never misreports what is running on the ad account.
+      if (plan.status === "pending_approval") {
+        return { ok: true, planId: a.planId, approvalUrl: `${ctx.baseUrl}/w/${a.workspaceId}/approvals?plan=${a.planId}` };
+      }
+      if (plan.status !== "draft") {
+        throw new ToolInputError(`Plan is ${plan.status}; only draft plans can be submitted for approval`);
+      }
+      // Re-check against the current policy; the stored report may predate a policy change.
+      const spec = CampaignSpecSchema.parse(JSON.parse(plan.spec_json));
+      const guard = evaluateGuardrails(spec, await wdb.getGuardrailPolicy());
       if (!guard.passed) return { ok: false, violations: guard.violations };
       await wdb.updateById("campaign_plans", a.planId, {
         status: "pending_approval",
+        guardrail_report_json: JSON.stringify(guard),
         updated_at: new Date().toISOString(),
       });
       return { ok: true, planId: a.planId, approvalUrl: `${ctx.baseUrl}/w/${a.workspaceId}/approvals?plan=${a.planId}` };

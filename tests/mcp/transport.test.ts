@@ -181,4 +181,27 @@ describe("Streamable HTTP /mcp", () => {
     expect(out.result?.isError).toBe(true);
     expect(out.result?.content?.[0]?.text).toContain("read-only");
   });
+
+  it("refuses to move a launched plan back into the approval queue", async () => {
+    const h = await setup();
+    const { accessToken } = await connect(h, { scope: "draft" });
+    h.raw
+      .prepare(
+        `INSERT INTO campaign_plans (id, workspace_id, title, channel, account_id, status, spec_json, diff_json, guardrail_report_json)
+         VALUES ('pln_live', 'ws_a', 'Live plan', 'meta_ads', 'act_1', 'active', '{}', '{}', '{"passed":true,"violations":[]}')`,
+      )
+      .run();
+    const out = await callJson(
+      await rpc(h, accessToken, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "request_approval", arguments: { workspaceId: "ws_a", planId: "pln_live" } },
+      }),
+    );
+    expect(out.result?.isError).toBe(true);
+    expect(out.result?.content?.[0]?.text).toContain("only draft plans");
+    const row = h.raw.prepare(`SELECT status FROM campaign_plans WHERE id = 'pln_live'`).get() as { status: string };
+    expect(row.status).toBe("active");
+  });
 });

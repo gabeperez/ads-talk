@@ -1,7 +1,19 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { CONNECTOR_CATALOG, getConnectorMeta } from "../connectors/base.ts";
-import { executeApprovedPlanPaused } from "../connectors/campaign-executor.ts";
+import {
+  activatePlan,
+  approvePlan,
+  draftOnlyMessage,
+  LaunchError,
+  pauseAllLaunchedCampaigns,
+  pausePlan,
+  recoverPlanLaunch,
+  STALE_LAUNCH_MS,
+  type LaunchDeps,
+  type MetaExecutionRecord,
+} from "../connectors/campaign-executor.ts";
+import { metaAdsManagerCampaignUrl } from "../connectors/adapters/meta-graph.ts";
 import { ingestCsvPayload } from "../connectors/csv-ingester.ts";
 import { hasLiveSync } from "../connectors/adapters/index.ts";
 import { saveConnection } from "../connectors/connections.ts";
@@ -14,7 +26,7 @@ import {
   verifyPassword,
 } from "../core/crypto.ts";
 import { composeDashboardFromPrompt, DashboardSpecSchema } from "../core/dashboard-spec.ts";
-import { buildApprovalDiff, CampaignSpecSchema, evaluateGuardrails } from "../core/guardrails.ts";
+import { buildApprovalDiff, CampaignSpecSchema, evaluateGuardrails, isLaunchableChannel } from "../core/guardrails.ts";
 import {
   detectThreeDayFatigue,
   explainMetricChange,
@@ -898,6 +910,8 @@ app.post("/api/w/:wsId/creatives/upload", async (c) => {
       r2MediaKey: r2Key,
       r2ThumbKey: isImage ? r2Key : null,
       phash,
+      // Meta launches take JPG or PNG images uploaded here (spec creatives[].imageR2Key).
+      metaLaunchEligible: isImage && /^(jpe?g|png)$/.test(ext),
     },
     201,
   );
@@ -1295,6 +1309,20 @@ app.patch("/api/w/:wsId/guardrails", async (c) => {
   return c.json({ policy: await wdb.getGuardrailPolicy() });
 });
 
+function launchDeps(c: Context<{ Bindings: EnvBindings }>, wdb: WorkspaceDB): LaunchDeps {
+  return { wdb, vault: getVault(c.env, c.req.url), env: c.env, storage: c.env.STORAGE };
+}
+
+function launchErrorResponse(c: Context<{ Bindings: EnvBindings }>, err: unknown) {
+  if (err instanceof LaunchError) {
+    const status = (err.status === 409 ? 409 : err.status >= 500 ? 502 : 400) as 400 | 409 | 502;
+    return c.json({ error: err.message, details: err.details }, status);
+  }
+  throw err;
+}
+
+// Engaging pauses every campaign Ads Talk launched, on the platform, one by one. The policy flag is
+// set first so no approval or activation can start while the pauses run.
 app.post("/api/w/:wsId/kill-switch", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("admin");
@@ -1311,29 +1339,28 @@ app.post("/api/w/:wsId/kill-switch", async (c) => {
     updated_at: new Date().toISOString(),
   });
 
-  if (body.active) {
-    // Pause any active plans in the workspace immediately.
-    const activePlans = await wdb.all<{ id: string }>(
-      `SELECT id FROM campaign_plans WHERE workspace_id = ? AND status = 'active'`,
-    );
-    for (const p of activePlans) {
-      await wdb.updateById("campaign_plans", p.id, {
-        status: "approved_paused",
-        updated_at: new Date().toISOString(),
-      });
-    }
-  }
+  const results = body.active ? await pauseAllLaunchedCampaigns(launchDeps(c, wdb)) : [];
+  const failed = results.filter((r) => !r.ok);
 
   await wdb.logAudit({
     action: body.active ? "guardrails.kill_switch_engaged" : "guardrails.kill_switch_released",
     resourceType: "guardrail_policy",
     resourceId: wdb.workspaceId,
     summary: body.active
-      ? "ENGAGED Workspace Kill Switch: paused active plans and blocked all writes"
-      : "Released Workspace Kill Switch",
+      ? failed.length > 0
+        ? `ENGAGED Workspace Kill Switch: paused ${results.length - failed.length} of ${results.length} Meta campaigns. FAILED to pause: ${failed.map((f) => f.campaignId).join(", ")}`
+        : `ENGAGED Workspace Kill Switch: paused ${results.length} Meta campaigns and blocked approvals and activations`
+      : "Released Workspace Kill Switch (no campaigns were reactivated)",
+    payload: { results },
   });
 
-  return c.json({ killSwitchActive: body.active });
+  return c.json({
+    killSwitchActive: body.active,
+    ok: failed.length === 0,
+    pausedCount: results.length - failed.length,
+    results,
+    failed,
+  });
 });
 
 app.get("/api/w/:wsId/plans", async (c) => {
@@ -1350,28 +1377,50 @@ app.get("/api/w/:wsId/plans", async (c) => {
     max_7d_spend_exposure: number;
     drafted_by_client: string;
     external_campaign_id: string | null;
+    execution_json: string | null;
+    last_platform_status: string | null;
+    last_platform_error: string | null;
+    last_platform_checked_at: string | null;
     created_at: string;
+    updated_at: string;
     approved_at: string | null;
     activated_at: string | null;
   }>(`SELECT * FROM campaign_plans WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 60`);
 
+  const staleBefore = Date.now() - STALE_LAUNCH_MS;
   return c.json({
-    plans: rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      channel: r.channel,
-      accountId: r.account_id,
-      status: r.status,
-      spec: JSON.parse(r.spec_json),
-      diff: JSON.parse(r.diff_json),
-      guardrails: JSON.parse(r.guardrail_report_json),
-      max7dSpendExposure: r.max_7d_spend_exposure,
-      draftedByClient: r.drafted_by_client,
-      externalCampaignId: r.external_campaign_id,
-      createdAt: r.created_at,
-      approvedAt: r.approved_at,
-      activatedAt: r.activated_at,
-    })),
+    plans: rows.map((r) => {
+      const execution = r.execution_json ? (JSON.parse(r.execution_json) as MetaExecutionRecord) : null;
+      return {
+        id: r.id,
+        title: r.title,
+        channel: r.channel,
+        accountId: r.account_id,
+        status: r.status,
+        launchable: isLaunchableChannel(r.channel),
+        launchBlockedReason: isLaunchableChannel(r.channel) ? null : draftOnlyMessage(r.channel),
+        spec: JSON.parse(r.spec_json),
+        diff: JSON.parse(r.diff_json),
+        guardrails: JSON.parse(r.guardrail_report_json),
+        max7dSpendExposure: r.max_7d_spend_exposure,
+        draftedByClient: r.drafted_by_client,
+        externalCampaignId: r.external_campaign_id,
+        execution,
+        adsManagerUrl:
+          r.channel === "meta_ads" && r.external_campaign_id
+            ? metaAdsManagerCampaignUrl(r.account_id, r.external_campaign_id)
+            : null,
+        platformStatus: r.last_platform_status,
+        platformError: r.last_platform_error,
+        platformCheckedAt: r.last_platform_checked_at,
+        canRecover:
+          (r.status === "launching" && new Date(r.updated_at).getTime() < staleBefore) ||
+          (r.status === "launch_failed" && Boolean(r.external_campaign_id)),
+        createdAt: r.created_at,
+        approvedAt: r.approved_at,
+        activatedAt: r.activated_at,
+      };
+    }),
   });
 });
 
@@ -1379,6 +1428,9 @@ app.post("/api/w/:wsId/plans", async (c) => {
   const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("editor");
   const spec = CampaignSpecSchema.parse(await c.req.json());
+  for (const cr of spec.creatives) {
+    if (cr.imageR2Key) wdb.assertOwnsR2Key(cr.imageR2Key);
+  }
   const policy = await wdb.getGuardrailPolicy();
   const guardrails = evaluateGuardrails(spec, policy);
   const diff = buildApprovalDiff(spec);
@@ -1410,103 +1462,49 @@ app.post("/api/w/:wsId/plans", async (c) => {
   return c.json({ id, status, guardrails, diff }, 201);
 });
 
-// Step 1 of 2-step launch: Human Approval -> creates campaign in PAUSED state on the platform.
+// Step 1 of 2-step launch: human approval creates the campaign PAUSED on Meta (campaign, ad set,
+// creatives, ads). Other channels are draft only and are refused here.
 app.post("/api/w/:wsId/plans/:planId/approve", async (c) => {
   const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
-  wdb.requireRole("admin");
-  const planId = c.req.param("planId");
-
-  const plan = await wdb.first<{ id: string; status: string; spec_json: string }>(
-    `SELECT id, status, spec_json FROM campaign_plans WHERE workspace_id = ? AND id = ?`,
-    planId,
-  );
-  if (!plan) throw new NotFoundError("Campaign plan not found");
-
-  const spec = CampaignSpecSchema.parse(JSON.parse(plan.spec_json));
-  const policy = await wdb.getGuardrailPolicy();
-  const guardrails = evaluateGuardrails(spec, policy);
-  if (!guardrails.passed) {
-    return c.json({ error: "Guardrail check failed", violations: guardrails.violations }, 400);
+  try {
+    const result = await approvePlan({ deps: launchDeps(c, wdb), planId: c.req.param("planId"), userId: user.id });
+    return c.json({
+      ok: true,
+      status: result.status,
+      externalCampaignId: result.record.campaignId,
+      execution: result.record,
+      platformStatus: result.effectiveStatus,
+    });
+  } catch (err) {
+    return launchErrorResponse(c, err);
   }
-
-  const execution = await executeApprovedPlanPaused({
-    wdb,
-    vault: getVault(c.env),
-    spec,
-  });
-
-  const now = new Date().toISOString();
-  await wdb.updateById("campaign_plans", planId, {
-    status: "approved_paused",
-    approved_by_user_id: user.id,
-    approved_at: now,
-    external_campaign_id: execution.externalCampaignId,
-    updated_at: now,
-  });
-
-  await wdb.logAudit({
-    action: "campaign_plan.approved_paused",
-    resourceType: "campaign_plan",
-    resourceId: planId,
-    summary: `Approved "${spec.title}" and staged PAUSED (${execution.externalCampaignId})`,
-    payload: { compiled: execution.compiled, liveExecuted: execution.liveExecuted },
-    previousState: { status: plan.status },
-  });
-
-  return c.json({
-    ok: true,
-    status: "approved_paused",
-    externalCampaignId: execution.externalCampaignId,
-    liveExecuted: execution.liveExecuted,
-  });
 });
 
-// Step 2 of 2-step launch: Explicit second human confirmation to flip PAUSED -> ACTIVE.
+// Step 2 of 2-step launch: explicit second confirmation sets the Meta campaign ACTIVE.
 app.post("/api/w/:wsId/plans/:planId/activate", async (c) => {
   const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
-  wdb.requireRole("admin");
-  const planId = c.req.param("planId");
-  const policy = await wdb.getGuardrailPolicy();
-  if (policy.kill_switch_active) {
-    return c.json({ error: "Cannot activate while Workspace Kill Switch is active" }, 400);
+  try {
+    const result = await activatePlan({ deps: launchDeps(c, wdb), planId: c.req.param("planId"), userId: user.id });
+    return c.json({ ok: true, status: result.status, platformStatus: result.effectiveStatus });
+  } catch (err) {
+    return launchErrorResponse(c, err);
   }
-
-  const plan = await wdb.first<{ id: string; title: string; status: string; external_campaign_id: string | null }>(
-    `SELECT id, title, status, external_campaign_id FROM campaign_plans WHERE workspace_id = ? AND id = ?`,
-    planId,
-  );
-  if (!plan) throw new NotFoundError("Campaign plan not found");
-  if (plan.status !== "approved_paused") {
-    return c.json({ error: "Plan must be approved and staged PAUSED before activating" }, 400);
-  }
-
-  const now = new Date().toISOString();
-  await wdb.updateById("campaign_plans", planId, {
-    status: "active",
-    activated_by_user_id: user.id,
-    activated_at: now,
-    updated_at: now,
-  });
-
-  await wdb.logAudit({
-    action: "campaign_plan.activated",
-    resourceType: "campaign_plan",
-    resourceId: planId,
-    summary: `Activated live campaign "${plan.title}" (${plan.external_campaign_id})`,
-    previousState: { status: "approved_paused" },
-  });
-
-  return c.json({ ok: true, status: "active" });
 });
 
 app.post("/api/w/:wsId/plans/:planId/reject", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("admin");
   const planId = c.req.param("planId");
-  await wdb.updateById("campaign_plans", planId, {
-    status: "rejected",
-    updated_at: new Date().toISOString(),
-  });
+  // Only plans with nothing on the ad account can be rejected. A launched campaign must be paused instead.
+  const rejected = await wdb.all<{ id: string }>(
+    `UPDATE campaign_plans SET status = 'rejected', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE workspace_id = ? AND id = ? AND status IN ('draft', 'pending_approval', 'launch_failed') AND external_campaign_id IS NULL
+     RETURNING id`,
+    planId,
+  );
+  if (rejected.length !== 1) {
+    return c.json({ error: "Only plans that have nothing on the ad account can be rejected. Pause a launched campaign instead." }, 409);
+  }
   await wdb.logAudit({
     action: "campaign_plan.rejected",
     resourceType: "campaign_plan",
@@ -1516,21 +1514,28 @@ app.post("/api/w/:wsId/plans/:planId/reject", async (c) => {
   return c.json({ ok: true, status: "rejected" });
 });
 
-app.post("/api/w/:wsId/plans/:planId/rollback", async (c) => {
+// Pauses the campaign on Meta. Kept at /rollback for existing clients; /pause is the same action.
+const pauseHandler = async (c: Context<{ Bindings: EnvBindings }>) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId")!);
+  try {
+    const result = await pausePlan({ deps: launchDeps(c, wdb), planId: c.req.param("planId")! });
+    return c.json({ ok: true, status: result.status, platformStatus: result.effectiveStatus });
+  } catch (err) {
+    return launchErrorResponse(c, err);
+  }
+};
+app.post("/api/w/:wsId/plans/:planId/pause", pauseHandler);
+app.post("/api/w/:wsId/plans/:planId/rollback", pauseHandler);
+
+// Cleans up a launch that was interrupted or whose cleanup left objects on Meta.
+app.post("/api/w/:wsId/plans/:planId/recover", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
-  wdb.requireRole("admin");
-  const planId = c.req.param("planId");
-  await wdb.updateById("campaign_plans", planId, {
-    status: "rolled_back",
-    updated_at: new Date().toISOString(),
-  });
-  await wdb.logAudit({
-    action: "campaign_plan.rolled_back",
-    resourceType: "campaign_plan",
-    resourceId: planId,
-    summary: `Rolled back and paused campaign plan ${planId}`,
-  });
-  return c.json({ ok: true, status: "rolled_back" });
+  try {
+    const result = await recoverPlanLaunch({ deps: launchDeps(c, wdb), planId: c.req.param("planId") });
+    return c.json({ ok: (result.cleanup?.failed.length ?? 0) === 0, status: result.status, cleanup: result.cleanup });
+  } catch (err) {
+    return launchErrorResponse(c, err);
+  }
 });
 
 app.get("/api/w/:wsId/audit-logs", async (c) => {

@@ -1,5 +1,6 @@
 import {
-  ArrowCounterClockwise,
+  ArrowSquareOut,
+  Broom,
   CheckCircle,
   PauseCircle,
   PlayCircle,
@@ -13,15 +14,30 @@ import { useOutletContext, useSearchParams } from "react-router-dom";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
 import { ApiError, apiFetch, formatMoney } from "../lib/api.ts";
 
+interface MetaExecution {
+  campaignId: string | null;
+  adSetId: string | null;
+  creatives: Array<{ specCreativeId: string; creativeId: string | null; adId: string | null }>;
+  cleanup?: { deleted: string[]; failed: Array<{ id: string; error: string }> };
+}
+
 interface CampaignPlanItem {
   id: string;
   title: string;
   channel: string;
   accountId: string;
   status: string;
+  launchable: boolean;
+  launchBlockedReason: string | null;
   max7dSpendExposure: number;
   draftedByClient: string;
   externalCampaignId: string | null;
+  execution: MetaExecution | null;
+  adsManagerUrl: string | null;
+  platformStatus: string | null;
+  platformError: string | null;
+  platformCheckedAt: string | null;
+  canRecover: boolean;
   createdAt: string;
   guardrails: {
     passed: boolean;
@@ -38,6 +54,49 @@ interface CampaignPlanItem {
     creatives: Array<{ creativeId: string; headline: string; cta: string; finalUrlWithUtms: string }>;
     rationale: string;
   };
+}
+
+interface KillSwitchResponse {
+  killSwitchActive: boolean;
+  ok: boolean;
+  pausedCount: number;
+  failed: Array<{ planId: string; title: string; campaignId: string; error: string | null }>;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  draft: "Draft",
+  pending_approval: "Pending approval",
+  launching: "Launching on Meta",
+  launch_failed: "Launch failed",
+  approved_paused: "Paused on Meta",
+  active: "Active on Meta",
+  rejected: "Rejected",
+  rolled_back: "Rolled back (legacy)",
+};
+
+const META_CTAS = [
+  ["LEARN_MORE", "Learn More"],
+  ["SHOP_NOW", "Shop Now"],
+  ["SIGN_UP", "Sign Up"],
+  ["SUBSCRIBE", "Subscribe"],
+  ["GET_OFFER", "Get Offer"],
+  ["GET_QUOTE", "Get Quote"],
+  ["ORDER_NOW", "Order Now"],
+  ["APPLY_NOW", "Apply Now"],
+  ["BOOK_NOW", "Book Now"],
+  ["CONTACT_US", "Contact Us"],
+  ["DOWNLOAD", "Download"],
+] as const;
+
+// Turns a 400 "Validation failed" (zod flatten) into readable text.
+function describeApiError(err: unknown): string {
+  if (!(err instanceof ApiError)) return "Action failed";
+  const d = err.details as { formErrors?: string[]; fieldErrors?: Record<string, string[]> } | undefined;
+  if (d && (d.formErrors || d.fieldErrors)) {
+    const msgs = [...(d.formErrors ?? []), ...Object.values(d.fieldErrors ?? {}).flat()];
+    if (msgs.length > 0) return `${err.message}: ${msgs.join(" ")}`;
+  }
+  return err.message;
 }
 
 interface AuditLogItem {
@@ -69,11 +128,14 @@ export function ApprovalsPage() {
   const [builderOpen, setBuilderOpen] = useState(Boolean(params.get("boost")));
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
+  const [confirmActivateId, setConfirmActivateId] = useState<string | null>(null);
+  const [killResult, setKillResult] = useState<KillSwitchResponse | null>(null);
 
   // Draft Campaign Builder form
   const [title, setTitle] = useState(params.get("boost") ? "Boost Organic Winner Test" : "");
   const [channel, setChannel] = useState<"meta_ads" | "tiktok_ads" | "google_ads" | "linkedin_ads" | "x_ads">("meta_ads");
-  const [accountId, setAccountId] = useState("act_primary");
+  const [accountId, setAccountId] = useState("");
   const [selectedCreativeId, setSelectedCreativeId] = useState(params.get("boost") || "crt_studio_01");
   const [objective, setObjective] = useState<"conversions" | "leads" | "traffic" | "awareness">("conversions");
   const [dailyBudget, setDailyBudget] = useState("100");
@@ -81,6 +143,9 @@ export function ApprovalsPage() {
   const [headline, setHeadline] = useState("See what works across every channel");
   const [primaryText, setPrimaryText] = useState("Testing top creative angle with enforced UTMs and daily spend caps.");
   const [destinationUrl, setDestinationUrl] = useState("https://ads.gabe.social");
+  const [metaPageId, setMetaPageId] = useState("");
+  const [metaPixelId, setMetaPixelId] = useState("");
+  const [cta, setCta] = useState<string>("LEARN_MORE");
   const [rationale, setRationale] = useState("Launching controlled creative test based on recent CPA & hook-rate leaders.");
 
   const loadAll = async () => {
@@ -119,15 +184,24 @@ export function ApprovalsPage() {
     void loadAll();
   }, [workspace.id]);
 
-  const runAction = async (fn: () => Promise<unknown>) => {
+  const runAction = async (fn: () => Promise<unknown>, planId?: string) => {
     setError(null);
+    if (planId) setBusyPlanId(planId);
     try {
       await fn();
-      await loadAll();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Action failed");
+      setError(describeApiError(err));
+    } finally {
+      setBusyPlanId(null);
+      await loadAll();
     }
   };
+
+  const planAction = (planId: string, action: "approve" | "activate" | "pause" | "reject" | "recover") =>
+    void runAction(
+      () => apiFetch(`/api/w/${workspace.id}/plans/${planId}/${action}`, { method: "POST" }),
+      planId,
+    );
 
   const handleCreateDraft = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,6 +210,8 @@ export function ApprovalsPage() {
       .replace(/[^a-z0-9]+/g, "_")
       .replace(/^_|_$/g, "") || "campaign_test";
 
+    const chosen = findCreative(selectedCreativeId);
+    const isMeta = channel === "meta_ads";
     await runAction(async () => {
       await apiFetch(`/api/w/${workspace.id}/plans`, {
         method: "POST",
@@ -159,17 +235,26 @@ export function ApprovalsPage() {
               creativeId: selectedCreativeId || "crt_studio_01",
               headline,
               primaryText,
-              cta: "Learn More",
+              cta: isMeta ? cta : "Learn More",
               destinationUrl,
+              imageR2Key: chosen?.mediaType === "image" && chosen.r2MediaKey ? chosen.r2MediaKey : undefined,
             },
           ],
+          meta: isMeta
+            ? {
+                pageId: metaPageId.trim(),
+                pixelId: metaPixelId.trim() || undefined,
+                specialAdCategories: [],
+                advantageAudience: false,
+              }
+            : undefined,
           utmParams: {
             utm_source: channel.replace("_ads", ""),
             utm_medium: "paid_social",
             utm_campaign: cleanCampaignSlug,
             utm_content: selectedCreativeId || "creative_01",
           },
-          executionMode: channel === "meta_ads" || channel === "tiktok_ads" ? "official_mcp" : "direct_api",
+          executionMode: "direct_api",
           rationale,
         }),
       });
@@ -179,12 +264,14 @@ export function ApprovalsPage() {
   };
 
   const toggleKillSwitch = () =>
-    void runAction(() =>
-      apiFetch(`/api/w/${workspace.id}/kill-switch`, {
+    void runAction(async () => {
+      setKillResult(null);
+      const res = await apiFetch<KillSwitchResponse>(`/api/w/${workspace.id}/kill-switch`, {
         method: "POST",
         body: JSON.stringify({ active: !killSwitch }),
-      }),
-    );
+      });
+      if (res.killSwitchActive) setKillResult(res);
+    });
 
   return (
     <div className="space-y-6">
@@ -192,7 +279,7 @@ export function ApprovalsPage() {
         <div>
           <h1 className="font-display text-2xl font-medium md:text-3xl">Campaigns & Approval Queue</h1>
           <p className="mt-1 text-sm" style={{ color: "var(--ink-secondary)" }}>
-            Every LLM-drafted or manual campaign lands here first, stages <strong>PAUSED</strong> inside workspace spend caps, and requires explicit human confirmation to activate.
+            Every LLM-drafted or manual campaign lands here first. Approving a Meta plan creates it on your ad account as <strong>PAUSED</strong>, and a second confirmation is needed to start spending. Other channels are draft only for now.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -218,7 +305,38 @@ export function ApprovalsPage() {
           }}
         >
           <ShieldWarning size={22} aria-hidden="true" />
-          Workspace Kill Switch is ENGAGED. All active plans have been paused and no campaigns can be approved or activated.
+          Workspace Kill Switch is ENGAGED. No campaign can be approved or activated until it is released.
+        </div>
+      )}
+
+      {killResult && killResult.failed.length > 0 && (
+        <div
+          role="alert"
+          className="studio-surface p-4 text-sm"
+          style={{
+            backgroundColor: "var(--status-danger-tint)",
+            borderColor: "var(--status-danger)",
+            color: "var(--status-danger)",
+            borderWidth: 2,
+          }}
+        >
+          <p className="flex items-center gap-2 font-semibold">
+            <WarningCircle size={20} aria-hidden="true" />
+            {killResult.failed.length} campaign{killResult.failed.length === 1 ? "" : "s"} could NOT be paused on Meta and may still be spending. Pause {killResult.failed.length === 1 ? "it" : "them"} in Ads Manager now.
+          </p>
+          <ul className="mt-2 space-y-1">
+            {killResult.failed.map((f) => (
+              <li key={f.planId}>
+                <strong>{f.title}</strong> (campaign <span className="font-mono-num">{f.campaignId}</span>): {f.error}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {killResult && killResult.failed.length === 0 && (
+        <div role="status" className="studio-surface p-4 text-sm">
+          Paused {killResult.pausedCount} campaign{killResult.pausedCount === 1 ? "" : "s"} on Meta. Meta confirmed each one as PAUSED.
         </div>
       )}
 
@@ -273,7 +391,7 @@ export function ApprovalsPage() {
                         border: "1px solid currentColor",
                       }}
                     >
-                      {p.status.replace("_", " ")}
+                      {STATUS_LABELS[p.status] ?? p.status.replace(/_/g, " ")}
                     </span>
                     <span className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
                       Drafted via {p.draftedByClient}
@@ -355,9 +473,9 @@ export function ApprovalsPage() {
                   <p className="mt-1 font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
                     {p.diff.schedule.startDate} &rarr; {p.diff.schedule.endDate}
                   </p>
-                  {p.externalCampaignId && (
-                    <p className="mt-1 font-mono-num text-xs" style={{ color: "var(--brand-teal)" }}>
-                      Platform ID: {p.externalCampaignId}
+                  {!p.launchable && (
+                    <p className="mt-1 text-xs" style={{ color: "var(--accent-orange)" }}>
+                      {p.launchBlockedReason}
                     </p>
                   )}
                 </div>
@@ -397,62 +515,163 @@ export function ApprovalsPage() {
                 </div>
               </div>
 
+              {(p.externalCampaignId || p.execution) && (
+                <div className="studio-sunken mt-4 rounded-lg p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold uppercase" style={{ color: "var(--ink-secondary)" }}>
+                      On Meta
+                    </p>
+                    {p.adsManagerUrl && (
+                      <a
+                        href={p.adsManagerUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[44px] items-center gap-1 font-medium"
+                        style={{ color: "var(--brand-teal)" }}
+                      >
+                        Open in Ads Manager
+                        <ArrowSquareOut size={14} aria-hidden="true" />
+                        <span className="sr-only">(opens in a new tab)</span>
+                      </a>
+                    )}
+                  </div>
+                  <dl className="mt-1 grid grid-cols-1 gap-x-4 gap-y-1 font-mono-num sm:grid-cols-2">
+                    <div>
+                      <dt className="inline" style={{ color: "var(--ink-secondary)" }}>Delivery status: </dt>
+                      <dd className="inline font-semibold">{p.platformStatus ?? "Not checked yet"}</dd>
+                    </div>
+                    {p.platformCheckedAt && (
+                      <div>
+                        <dt className="inline" style={{ color: "var(--ink-secondary)" }}>Checked: </dt>
+                        <dd className="inline">{p.platformCheckedAt.slice(0, 19).replace("T", " ")} UTC</dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt className="inline" style={{ color: "var(--ink-secondary)" }}>Campaign: </dt>
+                      <dd className="inline">{p.externalCampaignId ?? "None (deleted or never created)"}</dd>
+                    </div>
+                    {p.execution?.adSetId && (
+                      <div>
+                        <dt className="inline" style={{ color: "var(--ink-secondary)" }}>Ad set: </dt>
+                        <dd className="inline">{p.execution.adSetId}</dd>
+                      </div>
+                    )}
+                    {p.execution?.creatives.map((cr, i) => (
+                      <div key={`${cr.specCreativeId}-${i}`} className="sm:col-span-2">
+                        <dt className="inline" style={{ color: "var(--ink-secondary)" }}>Creative {i + 1}: </dt>
+                        <dd className="inline">
+                          {cr.creativeId ?? "not created"} · Ad {cr.adId ?? "not created"}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )}
+
+              {p.platformError && (
+                <div
+                  role="alert"
+                  className="mt-3 flex items-start gap-2 rounded-lg border p-3 text-xs"
+                  style={{
+                    backgroundColor: "var(--status-danger-tint)",
+                    borderColor: "var(--status-danger)",
+                    color: "var(--status-danger)",
+                  }}
+                >
+                  <WarningCircle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span>{p.platformError}</span>
+                </div>
+              )}
+
+              {confirmActivateId === p.id && p.status === "approved_paused" && (
+                <div
+                  role="alertdialog"
+                  aria-labelledby={`confirm-${p.id}`}
+                  className="mt-4 rounded-lg border p-4 text-sm"
+                  style={{ borderColor: "var(--accent-orange)", backgroundColor: "var(--accent-orange-tint)" }}
+                >
+                  <p id={`confirm-${p.id}`} className="font-semibold">
+                    Start spending on Meta?
+                  </p>
+                  <p className="mt-1">
+                    This sets campaign <span className="font-mono-num">{p.externalCampaignId}</span> to ACTIVE with a daily
+                    budget of <strong>{formatMoney(p.diff.budget.daily, p.diff.budget.currency)}</strong> ({p.diff.budget.currency}).
+                    Over 7 days it can spend up to {formatMoney(p.max7dSpendExposure, p.diff.budget.currency)}.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={killSwitch || busyPlanId === p.id}
+                      onClick={() => {
+                        setConfirmActivateId(null);
+                        planAction(p.id, "activate");
+                      }}
+                      className="btn-teal"
+                    >
+                      <PlayCircle size={18} aria-hidden="true" />
+                      Confirm: activate at {formatMoney(p.diff.budget.daily, p.diff.budget.currency)}/day
+                    </button>
+                    <button type="button" onClick={() => setConfirmActivateId(null)} className="btn-secondary">
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="mt-5 flex flex-wrap items-center gap-2 border-t pt-4" style={{ borderColor: "var(--border-subtle)" }}>
-                {p.status === "pending_approval" && (
+                {busyPlanId === p.id && (
+                  <p role="status" className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                    Waiting for Meta...
+                  </p>
+                )}
+
+                {(p.status === "pending_approval" || (p.status === "launch_failed" && !p.externalCampaignId)) && (
                   <>
                     <button
                       type="button"
-                      disabled={!p.guardrails.passed || killSwitch}
-                      onClick={() =>
-                        void runAction(() =>
-                          apiFetch(`/api/w/${workspace.id}/plans/${p.id}/approve`, { method: "POST" }),
-                        )
-                      }
+                      disabled={!p.launchable || !p.guardrails.passed || killSwitch || busyPlanId === p.id}
+                      aria-describedby={!p.launchable ? `blocked-${p.id}` : undefined}
+                      onClick={() => planAction(p.id, "approve")}
                       className="btn-primary"
                     >
                       <CheckCircle size={18} aria-hidden="true" />
-                      Approve &amp; Stage PAUSED
+                      {p.status === "launch_failed" ? "Retry: create PAUSED on Meta" : "Approve: create PAUSED on Meta"}
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        void runAction(() =>
-                          apiFetch(`/api/w/${workspace.id}/plans/${p.id}/reject`, { method: "POST" }),
-                        )
-                      }
+                      disabled={busyPlanId === p.id}
+                      onClick={() => planAction(p.id, "reject")}
                       className="btn-secondary"
                     >
                       Reject
                     </button>
+                    {!p.launchable && (
+                      <p id={`blocked-${p.id}`} className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                        Approval is off because launching on {p.channel.replace("_ads", "")} is not available yet.
+                      </p>
+                    )}
                   </>
                 )}
 
-                {p.status === "approved_paused" && (
+                {p.status === "approved_paused" && p.externalCampaignId && (
                   <>
                     <button
                       type="button"
-                      disabled={killSwitch}
-                      onClick={() =>
-                        void runAction(() =>
-                          apiFetch(`/api/w/${workspace.id}/plans/${p.id}/activate`, { method: "POST" }),
-                        )
-                      }
+                      disabled={killSwitch || busyPlanId === p.id}
+                      onClick={() => setConfirmActivateId(p.id)}
                       className="btn-teal"
                     >
                       <PlayCircle size={18} aria-hidden="true" />
-                      Step 2: Confirm Activate Live
+                      Step 2: Activate on Meta
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        void runAction(() =>
-                          apiFetch(`/api/w/${workspace.id}/plans/${p.id}/rollback`, { method: "POST" }),
-                        )
-                      }
+                      disabled={busyPlanId === p.id}
+                      onClick={() => planAction(p.id, "pause")}
                       className="btn-secondary"
                     >
-                      <ArrowCounterClockwise size={16} aria-hidden="true" />
-                      Rollback
+                      <PauseCircle size={16} aria-hidden="true" />
+                      Pause again on Meta
                     </button>
                   </>
                 )}
@@ -460,16 +679,31 @@ export function ApprovalsPage() {
                 {p.status === "active" && (
                   <button
                     type="button"
-                    onClick={() =>
-                      void runAction(() =>
-                        apiFetch(`/api/w/${workspace.id}/plans/${p.id}/rollback`, { method: "POST" }),
-                      )
-                    }
+                    disabled={busyPlanId === p.id}
+                    onClick={() => planAction(p.id, "pause")}
                     className="btn-danger"
                   >
-                    <ArrowCounterClockwise size={16} aria-hidden="true" />
-                    Pause &amp; Rollback
+                    <PauseCircle size={16} aria-hidden="true" />
+                    Pause on Meta
                   </button>
+                )}
+
+                {p.canRecover && (
+                  <button
+                    type="button"
+                    disabled={busyPlanId === p.id}
+                    onClick={() => planAction(p.id, "recover")}
+                    className="btn-secondary"
+                  >
+                    <Broom size={16} aria-hidden="true" />
+                    Clean up on Meta
+                  </button>
+                )}
+
+                {p.status === "launching" && !p.canRecover && (
+                  <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                    Launch in progress. If it has not finished after 5 minutes, a clean-up option appears here.
+                  </p>
                 )}
               </div>
             </article>
@@ -548,16 +782,16 @@ export function ApprovalsPage() {
               <div>
                 <label htmlFor="plan-channel" className="mb-1 block text-sm font-medium">Channel</label>
                 <select id="plan-channel" className="studio-input" value={channel} onChange={(e) => setChannel(e.target.value as typeof channel)}>
-                  <option value="meta_ads">Meta Ads (Official MCP)</option>
-                  <option value="tiktok_ads">TikTok Ads (Official MCP)</option>
-                  <option value="google_ads">Google Ads</option>
-                  <option value="linkedin_ads">LinkedIn Ads</option>
-                  <option value="x_ads">X Ads</option>
+                  <option value="meta_ads">Meta Ads</option>
+                  <option value="tiktok_ads">TikTok Ads (draft only)</option>
+                  <option value="google_ads">Google Ads (draft only)</option>
+                  <option value="linkedin_ads">LinkedIn Ads (draft only)</option>
+                  <option value="x_ads">X Ads (draft only)</option>
                 </select>
               </div>
               <div>
                 <label htmlFor="plan-account" className="mb-1 block text-sm font-medium">Ad Account ID</label>
-                <input id="plan-account" type="text" required className="studio-input" value={accountId} onChange={(e) => setAccountId(e.target.value)} />
+                <input id="plan-account" type="text" required placeholder={channel === "meta_ads" ? "act_123456789" : undefined} className="studio-input" value={accountId} onChange={(e) => setAccountId(e.target.value)} />
               </div>
             </div>
             <div className="grid grid-cols-3 gap-3">
@@ -628,6 +862,54 @@ export function ApprovalsPage() {
                 );
               })()}
             </div>
+            {channel === "meta_ads" ? (
+              <div className="space-y-3 rounded-lg border p-3" style={{ borderColor: "var(--border-subtle)" }}>
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Meta launches need a JPG or PNG creative uploaded in Ads Talk, the Facebook Page the ads run as and, for
+                  conversions or leads, the Pixel that records the event.
+                </p>
+                {(() => {
+                  const chosen = findCreative(selectedCreativeId);
+                  return !chosen || chosen.mediaType !== "image" || !chosen.r2MediaKey ? (
+                    <p role="alert" className="text-xs" style={{ color: "var(--status-danger)" }}>
+                      The selected creative is not an image uploaded in Ads Talk, so this plan cannot launch on Meta.
+                    </p>
+                  ) : null;
+                })()}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="plan-page" className="mb-1 block text-sm font-medium">Facebook Page ID</label>
+                    <input id="plan-page" type="text" inputMode="numeric" required className="studio-input" value={metaPageId} onChange={(e) => setMetaPageId(e.target.value)} />
+                  </div>
+                  <div>
+                    <label htmlFor="plan-pixel" className="mb-1 block text-sm font-medium">
+                      Pixel ID{objective === "conversions" || objective === "leads" ? "" : " (optional)"}
+                    </label>
+                    <input
+                      id="plan-pixel"
+                      type="text"
+                      inputMode="numeric"
+                      required={objective === "conversions" || objective === "leads"}
+                      className="studio-input"
+                      value={metaPixelId}
+                      onChange={(e) => setMetaPixelId(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="plan-cta" className="mb-1 block text-sm font-medium">Call to Action</label>
+                  <select id="plan-cta" className="studio-input" value={cta} onChange={(e) => setCta(e.target.value)}>
+                    {META_CTAS.map(([value, label]) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs" style={{ color: "var(--accent-orange)" }}>
+                Launching on this channel is not available yet. You can draft and review the plan, but approving it will not create anything.
+              </p>
+            )}
             <div>
               <label htmlFor="plan-headline" className="mb-1 block text-sm font-medium">Ad Headline</label>
               <input id="plan-headline" type="text" required className="studio-input" value={headline} onChange={(e) => setHeadline(e.target.value)} />

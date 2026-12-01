@@ -12,6 +12,7 @@ import {
 } from "../store.ts";
 import {
   extractMetaConversions,
+  fromMetaMinorUnits,
   META_GRAPH_BASE,
   type MetaAction,
   metaActId,
@@ -119,7 +120,7 @@ export const metaAdsAdapter: ChannelAdapter = {
           currency,
           status: c.effective_status,
           objective: c.objective ?? null,
-          dailyBudget: c.daily_budget ? Number(c.daily_budget) / 100 : null,
+          dailyBudget: c.daily_budget ? fromMetaMinorUnits(Number(c.daily_budget), currency) : null,
         },
         cache,
       );

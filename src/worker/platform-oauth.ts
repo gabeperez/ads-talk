@@ -137,7 +137,8 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
     url.searchParams.set("response_type", "code");
     url.searchParams.set(
       "scope",
-      "ads_read,ads_management,business_management,pages_show_list,pages_read_engagement,instagram_basic,instagram_manage_insights",
+      // pages_manage_ads lets launched ads run as the selected Page.
+      "ads_read,ads_management,business_management,pages_show_list,pages_read_engagement,pages_manage_ads,instagram_basic,instagram_manage_insights",
     );
     authorizeUrl = url.toString();
   } else if (provider === "google") {
