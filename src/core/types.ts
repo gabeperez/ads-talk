@@ -96,6 +96,8 @@ export interface GuardrailCheckResult {
 
 export interface EnvBindings {
   DB: D1Database;
+  // Durable per-connection sync runs (see src/worker/sync-workflow.ts).
+  SYNC_WORKFLOW?: Workflow<import("../worker/sync-workflow.ts").SyncWorkflowParams>;
   STORAGE: R2Bucket;
   WORKSPACE_AGENT: DurableObjectNamespace;
   ASSETS?: Fetcher;

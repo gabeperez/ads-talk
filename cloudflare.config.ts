@@ -19,8 +19,8 @@ export default defineConfig({
       runWorkerFirst: ["/api/*", "/mcp*", "/.well-known/*", "/oauth/*", "/share/*"],
     },
     triggers: [
-      triggers.scheduled({ schedule: "0 * * * *" }), // Hourly connector sync & fatigue check
-      triggers.scheduled({ schedule: "0 8 * * *" }), // 8am Morning Brief digest
+      triggers.scheduled({ schedule: "0 * * * *" }), // Hourly connector sync (deep 28-day pass at 18:00 UTC)
+      triggers.scheduled({ schedule: "0 8 * * *" }), // Daily fatigue alerts
     ],
     env: {
       ASSETS: bindings.assets(),
@@ -30,6 +30,11 @@ export default defineConfig({
       }),
       STORAGE: bindings.r2({
         name: "ads-talk-storage",
+      }),
+      SYNC_WORKFLOW: bindings.workflow({
+        name: "ads-talk-sync",
+        worker: "ads-talk",
+        exportName: "SyncWorkflow",
       }),
       WORKSPACE_AGENT: bindings.durableObject({
         worker: "ads-talk",
@@ -46,6 +51,10 @@ export default defineConfig({
     exports: {
       WorkspaceAgent: exports.durableObject({
         storage: "sqlite",
+      }),
+      SyncWorkflow: exports.workflow({
+        name: "ads-talk-sync",
+        concurrency: { limit: 10 },
       }),
     },
   },

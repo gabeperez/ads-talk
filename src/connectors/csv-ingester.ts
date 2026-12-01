@@ -1,6 +1,7 @@
 import { createId, sha256Hex } from "../core/crypto.ts";
 import type { ChannelId } from "../core/types.ts";
 import type { WorkspaceDB } from "../core/workspace-db.ts";
+import { type MetricInput, upsertMetrics } from "./store.ts";
 
 // Decodes UTF-8 or Japanese Shift-JIS (common in Japan ticketing/POS/sales exports).
 export function decodeCsvBytes(bytes: Uint8Array): { text: string; encoding: "utf-8" | "shift-jis" } {
@@ -144,6 +145,7 @@ export async function ingestCsvPayload(params: {
   const currency = params.currency || ws.currency || "USD";
   let rowsIngested = 0;
   let creativesUpserted = 0;
+  const metricInputs: MetricInput[] = [];
 
   for (const row of parsedRows) {
     const date = normalizeDate(
@@ -231,33 +233,35 @@ export async function ingestCsvPayload(params: {
     const sessions = Math.round(toNum(pickField(row, ["sessions", "セッション"])));
     const frequency = toNum(pickField(row, ["frequency", "フリークエンシー"]));
 
-    await params.wdb.insert("daily_metrics", {
-      id: createId("met"),
+    metricInputs.push({
       date,
       channel: params.channel,
-      source_type: params.sourceType,
-      account_id: "csv_import",
-      campaign_id: campaignId,
-      creative_id: creativeId,
-      attribution_window: "csv_reported",
+      sourceType: params.sourceType,
+      accountId: "csv_import",
+      campaignId,
+      creativeId,
+      attributionWindow: "csv_reported",
       currency,
       spend,
       impressions,
       reach,
       clicks,
-      video_3s_views: video3s,
-      video_thruplays: thruplays,
+      video3sViews: video3s,
+      videoThruplays: thruplays,
       conversions,
       revenue,
-      organic_likes: likes,
-      organic_comments: comments,
-      organic_shares: shares,
-      organic_saves: saves,
+      organicLikes: likes,
+      organicComments: comments,
+      organicShares: shares,
+      organicSaves: saves,
       sessions,
       frequency,
     });
     rowsIngested++;
   }
+
+  // Re-uploading the same report updates rows in place instead of doubling them.
+  await upsertMetrics(params.wdb, metricInputs);
 
   await params.wdb.logAudit({
     action: "csv.ingested",

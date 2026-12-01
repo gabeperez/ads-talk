@@ -3,7 +3,8 @@ import { z } from "zod";
 import { CONNECTOR_CATALOG, getConnectorMeta } from "../connectors/base.ts";
 import { executeApprovedPlanPaused } from "../connectors/campaign-executor.ts";
 import { ingestCsvPayload } from "../connectors/csv-ingester.ts";
-import { syncConnection } from "../connectors/platform-sync.ts";
+import { hasLiveSync } from "../connectors/adapters/index.ts";
+import { saveConnection } from "../connectors/connections.ts";
 import { tagCreativeAsset } from "../core/creative-tagger.ts";
 import {
   createId,
@@ -53,9 +54,11 @@ import {
   handlePlatformOAuthCallback,
   handlePlatformOAuthStart,
 } from "./platform-oauth.ts";
+import { dispatchScheduledSyncs, isoDaysAgo, startConnectionSync } from "./sync-dispatch.ts";
+import { SyncWorkflow } from "./sync-workflow.ts";
 import { WorkspaceAgent } from "./workspace-agent.ts";
 
-export { WorkspaceAgent };
+export { SyncWorkflow, WorkspaceAgent };
 
 export const app = new Hono<{ Bindings: EnvBindings }>();
 
@@ -640,7 +643,29 @@ app.get("/api/w/:wsId/connections", async (c) => {
     `SELECT id, channel, auth_mode, status, account_id, account_name, last_synced_at, last_error, created_at
      FROM connections WHERE workspace_id = ? ORDER BY created_at DESC`,
   );
-  return c.json({ connections: rows, catalog: CONNECTOR_CATALOG });
+  const latestRuns = await wdb.all<{
+    connection_id: string;
+    status: string;
+    error: string | null;
+    created_at: string;
+    finished_at: string | null;
+  }>(
+    `SELECT r.connection_id, r.status, r.error, r.created_at, r.finished_at
+     FROM sync_runs r
+     WHERE r.workspace_id = ? AND r.created_at = (
+       SELECT MAX(r2.created_at) FROM sync_runs r2
+       WHERE r2.workspace_id = r.workspace_id AND r2.connection_id = r.connection_id
+     )`,
+  );
+  const runByConn = new Map(latestRuns.map((r) => [r.connection_id, r]));
+  return c.json({
+    connections: rows.map((r) => ({
+      ...r,
+      liveSync: hasLiveSync(r.channel as ChannelId),
+      latestSync: runByConn.get(r.id) ?? null,
+    })),
+    catalog: CONNECTOR_CATALOG.map((entry) => ({ ...entry, liveSync: hasLiveSync(entry.id) })),
+  });
 });
 
 app.post("/api/w/:wsId/connections", async (c) => {
@@ -685,17 +710,14 @@ app.post("/api/w/:wsId/connections", async (c) => {
       )
     : null;
 
-  const id = createId("con");
-  await wdb.upsert("connections", {
-    id,
+  const id = await saveConnection(wdb, {
     channel: body.channel,
-    auth_mode: body.authMode,
-    status: "connected",
-    account_id: body.accountId.trim(),
-    account_name: body.accountName.trim(),
-    encrypted_read_credentials: encryptedRead,
-    encrypted_write_credentials: encryptedWrite,
-    metadata_json: JSON.stringify({ hasWriteToken: Boolean(encryptedWrite) }),
+    authMode: body.authMode,
+    accountId: body.accountId,
+    accountName: body.accountName,
+    encryptedRead,
+    encryptedWrite,
+    metadata: { hasWriteToken: Boolean(encryptedWrite) },
   });
 
   await wdb.logAudit({
@@ -725,20 +747,50 @@ app.delete("/api/w/:wsId/connections/:connId", async (c) => {
 app.post("/api/w/:wsId/connections/:connId/sync", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("editor");
-  const body = (await c.req.json().catch(() => ({}))) as { startDate?: string; endDate?: string };
+  const body = z
+    .object({
+      startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    })
+    .parse(await c.req.json().catch(() => ({})));
   const endDate = body.endDate || new Date().toISOString().slice(0, 10);
-  const startDate =
-    body.startDate || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const startDate = body.startDate || isoDaysAgo(30);
+  if (startDate > endDate) return c.json({ error: "startDate must be on or before endDate" }, 400);
+  const spanDays = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
+  if (spanDays > 400) return c.json({ error: "Sync window is limited to 400 days per run" }, 400);
 
-  const result = await syncConnection({
-    wdb,
-    storage: c.env.STORAGE,
-    vault: getVault(c.env),
-    connectionId: c.req.param("connId"),
+  const conn = await wdb.first<{ id: string; channel: ChannelId }>(
+    `SELECT id, channel FROM connections WHERE workspace_id = ? AND id = ?`,
+    c.req.param("connId"),
+  );
+  if (!conn) throw new NotFoundError("Connection not found");
+  if (!hasLiveSync(conn.channel)) {
+    return c.json(
+      { error: `${conn.channel} has no live API sync yet. Upload a CSV or forward reports to your drop address.` },
+      400,
+    );
+  }
+
+  const run = await startConnectionSync({
+    env: c.env,
+    workspaceId: wdb.workspaceId,
+    connectionId: conn.id,
+    trigger: "manual",
     startDate,
     endDate,
+    waitUntil: (p) => c.executionCtx.waitUntil(p),
   });
-  return c.json({ result });
+  return c.json({ syncRunId: run.syncRunId, mode: run.mode, startDate, endDate }, 202);
+});
+
+app.get("/api/w/:wsId/connections/:connId/sync-runs", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  const runs = await wdb.all(
+    `SELECT id, trigger, status, start_date, end_date, rows_upserted, error, created_at, finished_at
+     FROM sync_runs WHERE workspace_id = ? AND connection_id = ? ORDER BY created_at DESC LIMIT 20`,
+    c.req.param("connId"),
+  );
+  return c.json({ runs });
 });
 
 app.post("/api/w/:wsId/ingest/csv", async (c) => {
@@ -1852,8 +1904,14 @@ export default {
   async scheduled(controller: ScheduledController, env: EnvBindings, ctx: ExecutionContext) {
     ctx.waitUntil(
       (async () => {
-        const endDate = new Date().toISOString().slice(0, 10);
-        const startDate = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+        await ensureD1Schema(env.DB);
+        if (controller.cron === "0 * * * *") {
+          const dispatched = await dispatchScheduledSyncs(env, controller.scheduledTime);
+          console.log(JSON.stringify({ level: "info", message: "scheduled syncs dispatched", dispatched }));
+          return;
+        }
+        // Daily: fatigue alerts on the data the hourly syncs keep fresh.
+        const endDate = new Date(controller.scheduledTime).toISOString().slice(0, 10);
         const workspaces = await env.DB.prepare(`SELECT id FROM workspaces`).all<{ id: string }>();
         for (const ws of workspaces.results ?? []) {
           const wdb = WorkspaceDB.openSystem(env.DB, ws.id, `cron:${controller.cron}`);
@@ -1872,7 +1930,6 @@ export default {
               });
             }
           }
-          void startDate;
         }
       })(),
     );

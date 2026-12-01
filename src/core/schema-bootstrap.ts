@@ -1,14 +1,19 @@
 import migration0001 from "../../migrations/0001_initial.sql?raw";
 import migration0002 from "../../migrations/0002_platform_oauth.sql?raw";
+import migration0003 from "../../migrations/0003_sync_foundation.sql?raw";
+
+// Ordered list of every migration. New migrations must be appended here as well as
+// placed in /migrations for `cf d1 migrations apply`.
+export const MIGRATIONS: Array<{ name: string; sql: string }> = [
+  { name: "0001_initial.sql", sql: migration0001 },
+  { name: "0002_platform_oauth.sql", sql: migration0002 },
+  { name: "0003_sync_foundation.sql", sql: migration0003 },
+];
 
 let bootstrapped = false;
 
-// Ensures local Miniflare/D1 dev environments have all tables ready on first request.
-// Safe and idempotent because every statement uses CREATE TABLE/INDEX IF NOT EXISTS.
-export async function ensureD1Schema(db: D1Database): Promise<void> {
-  if (bootstrapped) return;
-  const allSql = `${migration0001}\n;\n${migration0002}`;
-  const statements = allSql
+export function splitSqlStatements(sql: string): string[] {
+  return sql
     .split(";")
     .map((s) =>
       s
@@ -18,9 +23,51 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
         .trim(),
     )
     .filter((s) => s.length > 0 && !s.toUpperCase().startsWith("PRAGMA"));
+}
 
-  for (const stmt of statements) {
-    await db.prepare(stmt).run();
+// Applies each migration exactly once. Migrations already applied by
+// `cf d1 migrations apply` (recorded in d1_migrations) are skipped, so ALTER TABLE
+// statements never run twice.
+export async function ensureD1Schema(db: D1Database): Promise<void> {
+  if (bootstrapped) return;
+
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS app_schema_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )`,
+    )
+    .run();
+
+  const applied = new Set<string>();
+  const own = await db.prepare(`SELECT name FROM app_schema_migrations`).all<{ name: string }>();
+  for (const r of own.results ?? []) applied.add(r.name);
+
+  const hasD1Table = await db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'd1_migrations'`)
+    .first<{ name: string }>();
+  if (hasD1Table) {
+    const d1 = await db.prepare(`SELECT name FROM d1_migrations`).all<{ name: string }>();
+    for (const r of d1.results ?? []) applied.add(r.name);
+  }
+
+  for (const m of MIGRATIONS) {
+    if (applied.has(m.name)) continue;
+    for (const stmt of splitSqlStatements(m.sql)) {
+      try {
+        await db.prepare(stmt).run();
+      } catch (err) {
+        // A column added by an earlier partial run is the only error safe to skip.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/duplicate column name/i.test(msg)) throw err;
+      }
+    }
+    await db.prepare(`INSERT OR IGNORE INTO app_schema_migrations (name) VALUES (?)`).bind(m.name).run();
+    // Record it for `cf d1 migrations apply` too, so a later CLI run does not re-apply it.
+    if (hasD1Table) {
+      await db.prepare(`INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)`).bind(m.name).run();
+    }
   }
   bootstrapped = true;
 }
