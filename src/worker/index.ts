@@ -40,12 +40,16 @@ import { handleInboundEmail } from "./email-handler.ts";
 import {
   getBaseUrl,
   handleAuthorizationServerMetadata,
+  handleMcpMethodNotAllowed,
   handleMcpRpc,
   handleOAuthAuthorizeGet,
   handleOAuthAuthorizePost,
   handleOAuthRegister,
+  handleOAuthRevoke,
   handleOAuthToken,
   handleProtectedResourceMetadata,
+  listUserMcpGrants,
+  revokeUserMcpGrant,
 } from "./mcp-server.ts";
 import {
   getOAuthProvidersStatus,
@@ -105,12 +109,16 @@ app.onError((err, c) => {
 // 1. OAuth 2.1 Discovery & Remote MCP Server (Claude, ChatGPT, Gemini CLI)
 // ---------------------------------------------------------------------------
 app.get("/.well-known/oauth-protected-resource", handleProtectedResourceMetadata);
+app.get("/.well-known/oauth-protected-resource/mcp", handleProtectedResourceMetadata);
 app.get("/.well-known/oauth-authorization-server", handleAuthorizationServerMetadata);
 app.post("/oauth/register", handleOAuthRegister);
 app.get("/oauth/authorize", handleOAuthAuthorizeGet);
 app.post("/oauth/authorize", handleOAuthAuthorizePost);
 app.post("/oauth/token", handleOAuthToken);
+app.post("/oauth/revoke", handleOAuthRevoke);
 app.post("/mcp", handleMcpRpc);
+app.get("/mcp", handleMcpMethodNotAllowed);
+app.delete("/mcp", handleMcpMethodNotAllowed);
 
 // ---------------------------------------------------------------------------
 // 2. Public Config, Health & Legal Callbacks (Meta Data Deletion)
@@ -1593,36 +1601,13 @@ app.delete("/api/w/:wsId/byok/:keyId", async (c) => {
 
 app.get("/api/mcp/tokens", async (c) => {
   const user = await requireUser(c);
-  const rows = await c.env.DB.prepare(
-    `SELECT id, client_name, allowed_workspace_ids_json, scope, last_used_at, expires_at, created_at
-     FROM mcp_oauth_tokens
-     WHERE user_id = ? AND revoked_at IS NULL
-     ORDER BY created_at DESC`,
-  )
-    .bind(user.id)
-    .all<{
-      id: string;
-      client_name: string;
-      allowed_workspace_ids_json: string;
-      scope: string;
-      last_used_at: string | null;
-      expires_at: string;
-      created_at: string;
-    }>();
-
-  return c.json({
-    tokens: (rows.results ?? []).map((t) => ({
-      ...t,
-      allowedWorkspaceIds: JSON.parse(t.allowed_workspace_ids_json || "[]"),
-    })),
-  });
+  return c.json({ tokens: await listUserMcpGrants(c.env.DB, user.id) });
 });
 
 app.delete("/api/mcp/tokens/:tokenId", async (c) => {
   const user = await requireUser(c);
-  await c.env.DB.prepare(`UPDATE mcp_oauth_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?`)
-    .bind(new Date().toISOString(), c.req.param("tokenId"), user.id)
-    .run();
+  const revoked = await revokeUserMcpGrant(c.env.DB, user.id, c.req.param("tokenId"));
+  if (!revoked) throw new NotFoundError("Connection not found");
   return c.json({ ok: true });
 });
 

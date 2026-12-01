@@ -170,3 +170,10 @@ describe("FX conversion", () => {
     expect(lookup("2026-11-01")).toBeNull();
   });
 });
+
+describe("migration splitting with semicolons in comments", () => {
+  it("does not split a statement on a semicolon inside a comment", () => {
+    const stmts = splitSqlStatements("-- first part; second part\nALTER TABLE a ADD COLUMN y INT;");
+    expect(stmts).toEqual(["ALTER TABLE a ADD COLUMN y INT"]);
+  });
+});

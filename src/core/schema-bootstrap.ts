@@ -1,6 +1,7 @@
 import migration0001 from "../../migrations/0001_initial.sql?raw";
 import migration0002 from "../../migrations/0002_platform_oauth.sql?raw";
 import migration0003 from "../../migrations/0003_sync_foundation.sql?raw";
+import migration0004 from "../../migrations/0004_mcp_oauth_hardening.sql?raw";
 import migration0007 from "../../migrations/0007_fx_native_currency.sql?raw";
 
 // Ordered list of every migration. New migrations must be appended here as well as
@@ -9,21 +10,21 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   { name: "0001_initial.sql", sql: migration0001 },
   { name: "0002_platform_oauth.sql", sql: migration0002 },
   { name: "0003_sync_foundation.sql", sql: migration0003 },
+  { name: "0004_mcp_oauth_hardening.sql", sql: migration0004 },
   { name: "0007_fx_native_currency.sql", sql: migration0007 },
 ];
 
 let bootstrapped = false;
 
+// Comments are removed before splitting so a semicolon inside a comment never splits
+// a statement. Migrations must not put semicolons inside string literals.
 export function splitSqlStatements(sql: string): string[] {
   return sql
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("--"))
+    .join("\n")
     .split(";")
-    .map((s) =>
-      s
-        .split("\n")
-        .filter((line) => !line.trim().startsWith("--"))
-        .join("\n")
-        .trim(),
-    )
+    .map((s) => s.trim())
     .filter((s) => s.length > 0 && !s.toUpperCase().startsWith("PRAGMA"));
 }
 
