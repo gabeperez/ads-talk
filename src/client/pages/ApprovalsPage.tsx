@@ -49,10 +49,21 @@ interface AuditLogItem {
   created_at: string;
 }
 
+interface WorkspaceCreativeItem {
+  id: string;
+  externalCreativeId: string;
+  channel: string;
+  title: string | null;
+  mediaType: string;
+  thumbnailUrl: string | null;
+  r2MediaKey: string | null;
+}
+
 export function ApprovalsPage() {
   const { workspace } = useOutletContext<WorkspaceOutletContext>();
   const [params] = useSearchParams();
   const [plans, setPlans] = useState<CampaignPlanItem[]>([]);
+  const [creatives, setCreatives] = useState<WorkspaceCreativeItem[]>([]);
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
   const [killSwitch, setKillSwitch] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(Boolean(params.get("boost")));
@@ -63,6 +74,7 @@ export function ApprovalsPage() {
   const [title, setTitle] = useState(params.get("boost") ? "Boost Organic Winner Test" : "");
   const [channel, setChannel] = useState<"meta_ads" | "tiktok_ads" | "google_ads" | "linkedin_ads" | "x_ads">("meta_ads");
   const [accountId, setAccountId] = useState("act_primary");
+  const [selectedCreativeId, setSelectedCreativeId] = useState(params.get("boost") || "crt_studio_01");
   const [objective, setObjective] = useState<"conversions" | "leads" | "traffic" | "awareness">("conversions");
   const [dailyBudget, setDailyBudget] = useState("100");
   const [geos, setGeos] = useState("US, JP");
@@ -74,18 +86,34 @@ export function ApprovalsPage() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [pRes, gRes, aRes] = await Promise.all([
+      const [pRes, gRes, aRes, cRes] = await Promise.all([
         apiFetch<{ plans: CampaignPlanItem[] }>(`/api/w/${workspace.id}/plans`),
         apiFetch<{ policy: { kill_switch_active: boolean } }>(`/api/w/${workspace.id}/guardrails`),
         apiFetch<{ logs: AuditLogItem[] }>(`/api/w/${workspace.id}/audit-logs`),
+        apiFetch<{ creatives: WorkspaceCreativeItem[] }>(`/api/w/${workspace.id}/creatives?days=90`),
       ]);
       setPlans(pRes.plans);
       setKillSwitch(gRes.policy.kill_switch_active);
       setLogs(aRes.logs);
+      setCreatives(cRes.creatives);
+      const firstCreative = cRes.creatives[0];
+      if (!params.get("boost") && firstCreative) {
+        setSelectedCreativeId((prev) =>
+          prev === "crt_studio_01" ? firstCreative.id : prev,
+        );
+      }
     } finally {
       setLoading(false);
     }
   };
+
+  const findCreative = (cid: string | undefined) =>
+    cid ? creatives.find((c) => c.id === cid || c.externalCreativeId === cid) : undefined;
+
+  const getMediaSrc = (c: WorkspaceCreativeItem | undefined) =>
+    c?.r2MediaKey
+      ? `/api/w/${workspace.id}/media/${encodeURIComponent(c.r2MediaKey)}`
+      : c?.thumbnailUrl || null;
 
   useEffect(() => {
     void loadAll();
@@ -128,7 +156,7 @@ export function ApprovalsPage() {
           },
           creatives: [
             {
-              creativeId: params.get("boost") || "crt_studio_01",
+              creativeId: selectedCreativeId || "crt_studio_01",
               headline,
               primaryText,
               cta: "Learn More",
@@ -139,7 +167,7 @@ export function ApprovalsPage() {
             utm_source: channel.replace("_ads", ""),
             utm_medium: "paid_social",
             utm_campaign: cleanCampaignSlug,
-            utm_content: params.get("boost") || "creative_01",
+            utm_content: selectedCreativeId || "creative_01",
           },
           executionMode: channel === "meta_ads" || channel === "tiktok_ads" ? "official_mcp" : "direct_api",
           rationale,
@@ -268,8 +296,58 @@ export function ApprovalsPage() {
                 </div>
               </div>
 
-              <div className="mt-4 grid grid-cols-1 gap-4 text-sm md:grid-cols-3">
-                <div>
+              <div className="mt-4 grid grid-cols-1 gap-4 text-sm md:grid-cols-12">
+                {(() => {
+                  const primaryCreativeSpec = p.diff.creatives[0];
+                  const matchedCreative = findCreative(primaryCreativeSpec?.creativeId);
+                  const previewSrc = getMediaSrc(matchedCreative);
+                  return (
+                    <div className="md:col-span-3">
+                      <p className="text-xs font-semibold uppercase" style={{ color: "var(--ink-secondary)" }}>
+                        Creative Preview
+                      </p>
+                      <div className="studio-sunken mt-1.5 overflow-hidden rounded-lg">
+                        <div className="aspect-[16/10] w-full overflow-hidden bg-black/5">
+                          {previewSrc && matchedCreative?.mediaType === "video" ? (
+                            <video
+                              src={previewSrc}
+                              width={320}
+                              height={200}
+                              controls
+                              playsInline
+                              preload="metadata"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : previewSrc ? (
+                            <img
+                              src={previewSrc}
+                              alt={matchedCreative?.title || primaryCreativeSpec?.headline || "Campaign creative"}
+                              width={320}
+                              height={200}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full flex-col items-center justify-center p-2 text-center">
+                              <span className="font-mono-num text-[11px] uppercase" style={{ color: "var(--ink-secondary)" }}>
+                                {primaryCreativeSpec?.creativeId || "External Creative"}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                        {primaryCreativeSpec && (
+                          <div className="px-2.5 py-2">
+                            <p className="truncate text-xs font-medium">{primaryCreativeSpec.headline}</p>
+                            <p className="font-mono-num text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                              CTA: {primaryCreativeSpec.cta}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <div className="md:col-span-3">
                   <p className="text-xs font-semibold uppercase" style={{ color: "var(--ink-secondary)" }}>
                     Execution Route & Schedule
                   </p>
@@ -284,7 +362,7 @@ export function ApprovalsPage() {
                   )}
                 </div>
 
-                <div>
+                <div className="md:col-span-3">
                   <p className="text-xs font-semibold uppercase" style={{ color: "var(--ink-secondary)" }}>
                     Targeting & Creative UTMs
                   </p>
@@ -298,7 +376,7 @@ export function ApprovalsPage() {
                   )}
                 </div>
 
-                <div>
+                <div className="md:col-span-3">
                   <p className="text-xs font-semibold uppercase" style={{ color: "var(--ink-secondary)" }}>
                     Guardrail Preflight
                   </p>
@@ -500,6 +578,55 @@ export function ApprovalsPage() {
                 <label htmlFor="plan-geos" className="mb-1 block text-sm font-medium">Geos (ISO)</label>
                 <input id="plan-geos" type="text" required className="studio-input" value={geos} onChange={(e) => setGeos(e.target.value)} />
               </div>
+            </div>
+            <div>
+              <label htmlFor="plan-creative" className="mb-1 block text-sm font-medium">Creative Asset</label>
+              <select
+                id="plan-creative"
+                className="studio-input"
+                value={selectedCreativeId}
+                onChange={(e) => setSelectedCreativeId(e.target.value)}
+              >
+                {creatives.length === 0 ? (
+                  <option value="crt_studio_01">Default Studio Creative (crt_studio_01)</option>
+                ) : (
+                  creatives.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {(c.title || c.externalCreativeId)} ({c.mediaType} · {c.channel.replace("_", " ")})
+                    </option>
+                  ))
+                )}
+              </select>
+              {(() => {
+                const chosen = findCreative(selectedCreativeId);
+                const chosenSrc = getMediaSrc(chosen);
+                if (!chosenSrc) return null;
+                return (
+                  <div className="studio-sunken mt-2 overflow-hidden rounded-lg">
+                    <div className="aspect-[16/9] max-h-40 w-full overflow-hidden bg-black/5">
+                      {chosen?.mediaType === "video" ? (
+                        <video
+                          src={chosenSrc}
+                          width={320}
+                          height={180}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={chosenSrc}
+                          alt={chosen?.title || "Selected creative preview"}
+                          width={320}
+                          height={180}
+                          className="h-full w-full object-cover"
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
             <div>
               <label htmlFor="plan-headline" className="mb-1 block text-sm font-medium">Ad Headline</label>

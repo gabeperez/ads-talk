@@ -52,6 +52,22 @@ export { WorkspaceAgent };
 
 export const app = new Hono<{ Bindings: EnvBindings }>();
 
+// Enforce canonical HTTPS + non-www redirect if an HTTP or www request reaches the Worker directly.
+app.use("*", async (c, next) => {
+  const url = new URL(c.req.url);
+  const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (!isLocal) {
+    const isHttp = url.protocol === "http:";
+    const isWww = url.hostname === "www.ads.gabe.social";
+    if (isHttp || isWww) {
+      url.protocol = "https:";
+      if (isWww) url.hostname = "ads.gabe.social";
+      return c.redirect(url.toString(), 301);
+    }
+  }
+  return next();
+});
+
 app.use("*", securityHeadersMiddleware);
 app.use("*", csrfOriginCheck);
 app.use("*", async (c, next) => {
@@ -730,15 +746,118 @@ app.post("/api/w/:wsId/ingest/csv", async (c) => {
   return c.json({ result }, 201);
 });
 
-// Private R2 media proxy strictly verifying workspace ownership of the object key.
+// Direct image/video creative asset upload into private workspace R2 storage.
+app.post("/api/w/:wsId/creatives/upload", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) {
+    return c.json({ error: "Creative image or video file is required" }, 400);
+  }
+  if (file.size > 25 * 1024 * 1024) {
+    return c.json({ error: "Creative asset exceeds 25 MB limit" }, 400);
+  }
+
+  const contentType = file.type || "application/octet-stream";
+  const isVideo = contentType.startsWith("video/") || /\.(mp4|webm|mov)$/i.test(file.name);
+  const isImage = contentType.startsWith("image/") || /\.(jpg|jpeg|png|webp|gif)$/i.test(file.name);
+  if (!isVideo && !isImage) {
+    return c.json({ error: "Only JPG, PNG, WebP, GIF, MP4, WebM, and MOV files are supported" }, 400);
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const phash = Array.from(new Uint8Array(digest))
+    .slice(0, 8)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  const ext = (file.name.split(".").pop() || (isVideo ? "mp4" : "jpg"))
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+  const creativeId = createId("crt");
+  const r2Key = wdb.buildR2Key("creatives", `${creativeId}_${phash}.${ext}`);
+
+  await c.env.STORAGE.put(r2Key, bytes, {
+    httpMetadata: { contentType: isVideo ? contentType || "video/mp4" : contentType || "image/jpeg" },
+    customMetadata: { workspaceId: wdb.workspaceId, phash, mediaType: isVideo ? "video" : "image" },
+  });
+
+  const title = String(form.get("title") || file.name.replace(/\.[^.]+$/, "")).trim().slice(0, 120);
+  const caption = String(form.get("caption") || "").trim() || null;
+  const channel = String(form.get("channel") || "meta_ads");
+  const sourceType = form.get("sourceType") === "organic" ? "organic" : "paid";
+  const aspectRatio = String(form.get("aspectRatio") || (isVideo ? "9:16" : "16:9"));
+
+  await wdb.insert("creative_assets", {
+    id: creativeId,
+    channel,
+    source_type: sourceType,
+    external_id: `upload_${creativeId}`,
+    phash,
+    media_type: isVideo ? "video" : "image",
+    title,
+    caption,
+    r2_thumb_key: isImage ? r2Key : null,
+    r2_media_key: r2Key,
+    aspect_ratio: aspectRatio,
+  });
+
+  await wdb.logAudit({
+    action: "creative.uploaded",
+    resourceType: "creative_asset",
+    resourceId: creativeId,
+    summary: `Uploaded ${isVideo ? "video" : "image"} creative "${title}" (${Math.round(file.size / 1024)} KB) to private R2`,
+    payload: { r2Key, phash, channel, sourceType },
+  });
+
+  return c.json(
+    {
+      creativeId,
+      mediaType: isVideo ? "video" : "image",
+      r2MediaKey: r2Key,
+      r2ThumbKey: isImage ? r2Key : null,
+      phash,
+    },
+    201,
+  );
+});
+
+// Private R2 media proxy strictly verifying workspace ownership + supporting HTTP Range video streaming.
 app.get("/api/w/:wsId/media/:key{.*}", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   const key = decodeURIComponent(c.req.param("key"));
   wdb.assertOwnsR2Key(key);
+
+  const rangeHeader = c.req.header("range");
+  if (rangeHeader) {
+    const match = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+    if (match) {
+      const start = Number(match[1]);
+      const head = await c.env.STORAGE.head(key);
+      if (!head) throw new NotFoundError("Media object not found");
+      const end = match[2] ? Math.min(Number(match[2]), head.size - 1) : head.size - 1;
+      const length = end - start + 1;
+      const obj = await c.env.STORAGE.get(key, { range: { offset: start, length } });
+      if (!obj) throw new NotFoundError("Media object not found");
+      const headers = new Headers();
+      obj.writeHttpMetadata(headers);
+      headers.set("Accept-Ranges", "bytes");
+      headers.set("Content-Range", `bytes ${start}-${end}/${head.size}`);
+      headers.set("Content-Length", String(length));
+      headers.set("Cache-Control", "private, max-age=3600");
+      return new Response(obj.body, { status: 206, headers });
+    }
+  }
+
   const obj = await c.env.STORAGE.get(key);
   if (!obj) throw new NotFoundError("Media object not found");
   const headers = new Headers();
   obj.writeHttpMetadata(headers);
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Content-Length", String(obj.size));
   headers.set("Cache-Control", "private, max-age=3600");
   return new Response(obj.body, { headers });
 });

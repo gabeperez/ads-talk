@@ -281,6 +281,7 @@ export interface CreativePerformanceRow {
   title: string;
   caption: string | null;
   r2ThumbKey: string | null;
+  r2MediaKey: string | null;
   aspectRatio: string | null;
   durationSec: number | null;
   tags: CreativeTags;
@@ -399,6 +400,7 @@ export async function getTopCreatives(
     title: string;
     caption: string | null;
     r2_thumb_key: string | null;
+    r2_media_key: string | null;
     aspect_ratio: string | null;
     duration_sec: number | null;
     ai_tags_json: string;
@@ -473,6 +475,7 @@ export async function getTopCreatives(
       title: r.title,
       caption: r.caption,
       r2ThumbKey: r.r2_thumb_key,
+      r2MediaKey: r.r2_media_key,
       aspectRatio: r.aspect_ratio,
       durationSec: r.duration_sec,
       tags,

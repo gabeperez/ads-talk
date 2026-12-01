@@ -6,7 +6,7 @@ export default defineConfig({
     compatibilityDate: "2026-12-01",
     compatibilityFlags: ["nodejs_compat"],
     entrypoint: "./src/worker/index.ts",
-    domains: ["ads.gabe.social"],
+    domains: ["ads.gabe.social", "www.ads.gabe.social"],
     previewUrls: true,
     observability: {
       enabled: true,

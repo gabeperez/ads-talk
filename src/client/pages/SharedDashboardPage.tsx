@@ -9,6 +9,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { StudioChartTooltip } from "../components/StudioTooltip.tsx";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
 import { ApiError, apiFetch, formatMoney } from "../lib/api.ts";
 
@@ -168,9 +169,9 @@ export function SharedDashboardPage() {
                     <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 3" />
                     <XAxis dataKey="date" tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
                     <YAxis tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
-                    <Tooltip />
-                    <Area type="monotone" dataKey="revenue" stroke="var(--chart-1)" fill="var(--brand-teal-tint)" />
-                    <Area type="monotone" dataKey="spend" stroke="var(--chart-2)" fill="var(--accent-orange-tint)" />
+                    <Tooltip content={<StudioChartTooltip currency={payload.dashboard.currency} />} />
+                    <Area isAnimationActive={false} type="monotone" dataKey="revenue" stroke="var(--chart-1)" fill="var(--brand-teal-tint)" />
+                    <Area isAnimationActive={false} type="monotone" dataKey="spend" stroke="var(--chart-2)" fill="var(--accent-orange-tint)" />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>

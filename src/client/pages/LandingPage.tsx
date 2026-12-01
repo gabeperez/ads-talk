@@ -4,9 +4,12 @@ import {
   FilmStrip,
   Funnel,
   GitBranch,
+  Pause,
+  Play,
   PlugsConnected,
   ShieldCheck,
 } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
 
@@ -17,6 +20,31 @@ const CHANNELS = [
 ];
 
 export function LandingPage() {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    // Respect prefers-reduced-motion: only autoplay muted video when user allows motion.
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduced && videoRef.current) {
+      videoRef.current
+        .play()
+        .then(() => setPlaying(true))
+        .catch(() => setPlaying(false));
+    }
+  }, []);
+
+  const togglePlay = () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      vid.play().then(() => setPlaying(true)).catch(() => {});
+    } else {
+      vid.pause();
+      setPlaying(false);
+    }
+  };
+
   return (
     <div className="min-h-screen" style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-primary)" }}>
       <a
@@ -56,13 +84,13 @@ export function LandingPage() {
       </header>
 
       <main id="main-content">
-        {/* Asymmetric Hero: Editorial statement on left, real architectural proofing sheet on right */}
-        <section className="mx-auto max-w-6xl px-5 py-14 md:py-20">
-          <div className="grid grid-cols-1 items-start gap-10 lg:grid-cols-12">
-            <div className="lg:col-span-7">
+        {/* Visual-First Editorial Hero + Remotion Motion Walkthrough */}
+        <section className="mx-auto max-w-6xl px-5 py-12 md:py-16">
+          <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12">
+            <div className="lg:col-span-6">
               <h1
                 className="font-display font-medium leading-tight"
-                style={{ fontSize: "clamp(2.1rem, 1.5rem + 2.4vw, 3.4rem)" }}
+                style={{ fontSize: "clamp(2.1rem, 1.5rem + 2.2vw, 3.25rem)" }}
               >
                 Cross-channel ad clarity and safe campaign launches, using the AI you already pay for.
               </h1>
@@ -71,12 +99,12 @@ export function LandingPage() {
                 style={{ color: "var(--ink-secondary)" }}
               >
                 Ads Talk unifies paid ads, organic social, GA4, and CSV/email sales reports inside
-                isolated client workspaces. Inspect creative performance side by side, compose live
+                isolated client workspaces. Proof visual creatives side by side, compose live
                 dashboards on demand, and connect Claude, ChatGPT, or Gemini via workspace-pinned
-                OAuth 2.1 MCP with human-approved campaign launches.
+                OAuth 2.1 MCP with human-approved launches.
               </p>
 
-              <div className="mt-8 flex flex-wrap items-center gap-3">
+              <div className="mt-7 flex flex-wrap items-center gap-3">
                 <Link to="/signup" className="btn-primary">
                   Create Free Workspace
                 </Link>
@@ -85,7 +113,10 @@ export function LandingPage() {
                 </a>
               </div>
 
-              <dl className="mt-10 grid grid-cols-1 gap-4 border-t pt-6 sm:grid-cols-3" style={{ borderColor: "var(--border-subtle)" }}>
+              <dl
+                className="mt-9 grid grid-cols-1 gap-4 border-t pt-6 sm:grid-cols-3"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
                 <div>
                   <dt className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--ink-secondary)" }}>
                     Data Layer
@@ -99,7 +130,7 @@ export function LandingPage() {
                     LLM Surface
                   </dt>
                   <dd className="mt-1 font-mono-num text-sm font-medium">
-                    OAuth 2.1 Remote MCP + BYOK
+                    OAuth 2.1 Remote MCP
                   </dd>
                 </div>
                 <div>
@@ -107,141 +138,160 @@ export function LandingPage() {
                     Spend Safety
                   </dt>
                   <dd className="mt-1 font-mono-num text-sm font-medium">
-                    PAUSED-first + Human Approval
+                    PAUSED-first Approval
                   </dd>
                 </div>
               </dl>
             </div>
 
-            {/* Proofing Sheet Architectural Diagram Card (honestly labeled as workflow schematic) */}
-            <aside className="studio-surface p-6 lg:col-span-5" aria-label="Execution architecture summary">
-              <div className="flex items-center justify-between border-b pb-3" style={{ borderColor: "var(--border-subtle)" }}>
-                <span className="font-display text-base font-medium">How a campaign moves safely</span>
+            {/* Remotion-Rendered Walkthrough Video Showcase */}
+            <figure className="studio-surface overflow-hidden lg:col-span-6">
+              <div className="aspect-video w-full" style={{ backgroundColor: "var(--bg-sunken)" }}>
+                <video
+                  ref={videoRef}
+                  src="/media/ads-talk-walkthrough.mp4"
+                  poster="/media/ads-talk-poster.png"
+                  width={1280}
+                  height={720}
+                  muted
+                  loop
+                  playsInline
+                  preload="metadata"
+                  className="h-full w-full object-cover"
+                  aria-label="Ads Talk 12-second workflow walkthrough showing creative proofing, dynamic MCP dashboards, and 2-step PAUSED campaign approval"
+                />
+              </div>
+              <figcaption
+                className="flex items-center justify-between gap-3 border-t px-4 py-2.5"
+                style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
+              >
                 <span className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
-                  2-STEP GATE
+                  WORKFLOW REEL · 12S STUDIO WALKTHROUGH
                 </span>
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  aria-label={playing ? "Pause workflow video" : "Play workflow video"}
+                  className="btn-secondary min-h-[44px] px-3 py-1.5 text-xs"
+                >
+                  {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+                  {playing ? "Pause" : "Play"}
+                </button>
+              </figcaption>
+            </figure>
+          </div>
+        </section>
+
+        {/* Visual Editorial Feature Band: Sunlit Proofing Table & Darkroom Desk Photography */}
+        <section
+          className="border-y py-16"
+          style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-sunken)" }}
+        >
+          <div className="mx-auto max-w-6xl space-y-12 px-5">
+            <div className="grid grid-cols-1 items-center gap-8 lg:grid-cols-12">
+              <div className="overflow-hidden rounded-xl border lg:col-span-7" style={{ borderColor: "var(--border-subtle)" }}>
+                <img
+                  src="/media/studio-proofing-table.jpg"
+                  alt="Sunlit creative agency proofing table with photographic prints, deep teal and terracotta color swatches, brass ruler, and medium-format camera lens"
+                  width={1376}
+                  height={768}
+                  fetchPriority="high"
+                  className="aspect-video w-full object-cover"
+                />
               </div>
-              <ol className="mt-4 space-y-4 text-sm">
-                <li className="flex gap-3">
-                  <span
-                    className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded font-mono-num text-xs font-semibold"
-                    style={{ backgroundColor: "var(--brand-teal-tint)", color: "var(--brand-teal)" }}
-                  >
-                    1
-                  </span>
+              <div className="space-y-5 lg:col-span-5">
+                <div className="flex gap-3">
+                  <FilmStrip size={26} style={{ color: "var(--brand-teal)" }} className="shrink-0" aria-hidden="true" />
                   <div>
-                    <p className="font-semibold">Normalized warehouse reads</p>
-                    <p style={{ color: "var(--ink-secondary)" }}>
-                      Cloudflare D1 and private R2 store hourly syncs, thumbnails, and verified metric definitions.
+                    <h2 className="font-display text-2xl font-medium">
+                      Proof paid and organic creatives side by side
+                    </h2>
+                    <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                      Upload ad images and MP4/WebM videos directly into private Cloudflare R2 or
+                      mirror thumbnails automatically during sync. Group identical assets across
+                      channels by content hash, auto-tag hooks and formats with Gemini Flash, and
+                      promote winning organic posts into paid drafts.
                     </p>
                   </div>
-                </li>
-                <li className="flex gap-3">
-                  <span
-                    className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded font-mono-num text-xs font-semibold"
-                    style={{ backgroundColor: "var(--brand-teal-tint)", color: "var(--brand-teal)" }}
-                  >
-                    2
-                  </span>
-                  <div>
-                    <p className="font-semibold">Your LLM drafts against guardrails</p>
-                    <p style={{ color: "var(--ink-secondary)" }}>
-                      Claude, ChatGPT, or Gemini calls <code className="font-mono-num">draft_campaign</code>; budget ceilings and UTM rules run automatically.
-                    </p>
-                  </div>
-                </li>
-                <li className="flex gap-3">
-                  <span
-                    className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded font-mono-num text-xs font-semibold"
-                    style={{ backgroundColor: "var(--accent-orange-tint)", color: "var(--accent-orange)" }}
-                  >
-                    3
-                  </span>
-                  <div>
-                    <p className="font-semibold">Human approves into PAUSED state</p>
-                    <p style={{ color: "var(--ink-secondary)" }}>
-                      You inspect exact 7-day spend exposure in the Approval Queue, stage PAUSED, then confirm activation.
-                    </p>
-                  </div>
-                </li>
-              </ol>
-            </aside>
-          </div>
-        </section>
-
-        {/* Varied Composition 2: Full-width sunken channel ledger */}
-        <section className="border-y py-14" style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-sunken)" }}>
-          <div className="mx-auto max-w-6xl px-5">
-            <div className="max-w-2xl">
-              <h2 className="font-display text-2xl font-medium md:text-3xl">
-                Every paid, organic, and offline signal in one schema
-              </h2>
-              <p className="mt-2 text-sm md:text-base" style={{ color: "var(--ink-secondary)" }}>
-                Connect APIs via OAuth, Agency System User tokens, TikTok official PKCE MCP, or forward daily CSV reports (UTF-8 and Japanese Shift-JIS) to a rotatable workspace email address.
-              </p>
-            </div>
-            <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-3">
-              {CHANNELS.map((col) => (
-                <div key={col.group} className="studio-surface p-5">
-                  <h3 className="font-display text-lg font-medium">{col.group}</h3>
-                  <ul className="mt-3 space-y-2 text-sm">
-                    {col.items.map((item) => (
-                      <li key={item} className="flex items-center gap-2">
-                        <CheckCircle size={16} style={{ color: "var(--brand-teal)" }} aria-hidden="true" />
-                        <span>{item}</span>
-                      </li>
-                    ))}
-                  </ul>
                 </div>
-              ))}
+                <div className="flex gap-3">
+                  <Funnel size={26} style={{ color: "var(--accent-orange)" }} className="shrink-0" aria-hidden="true" />
+                  <div>
+                    <h3 className="font-display text-lg font-medium">Zero-hallucination semantic layer</h3>
+                    <p className="mt-1 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                      Every ROAS, MER, CPA, and Hook Rate widget compiles against verified SQL
+                      definitions with explicit attribution windows and an Inspect Query toggle.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 items-center gap-8 lg:grid-cols-12">
+              <div className="order-2 space-y-5 lg:order-1 lg:col-span-5">
+                <div className="flex gap-3">
+                  <PlugsConnected size={26} style={{ color: "var(--brand-teal)" }} className="shrink-0" aria-hidden="true" />
+                  <div>
+                    <h2 className="font-display text-2xl font-medium">
+                      Bring Claude, ChatGPT, or Gemini via Remote MCP
+                    </h2>
+                    <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                      Skip paying double for closed AI wrappers. Connect Ads Talk once via OAuth 2.1
+                      with workspace-pinned consent so your existing subscription can run audits,
+                      build saved dashboards, and draft guarded campaigns.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex gap-3">
+                  <ShieldCheck size={26} style={{ color: "var(--accent-orange)" }} className="shrink-0" aria-hidden="true" />
+                  <div>
+                    <h3 className="font-display text-lg font-medium">Isolated workspaces &amp; team invites</h3>
+                    <p className="mt-1 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                      Label workspaces per client or market. Every workspace gets its own
+                      AES-256-GCM encryption key, Durable Object agent memory, R2 prefix, and
+                      role-scoped team invitations.
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="order-1 overflow-hidden rounded-xl border lg:order-2 lg:col-span-7" style={{ borderColor: "var(--border-subtle)" }}>
+                <img
+                  src="/media/studio-darkroom-monitor.jpg"
+                  alt="Warm minimalist creative studio desk at dusk with brass lamp and matte monitor showing teal and terracotta architectural moodboard blocks"
+                  width={1376}
+                  height={768}
+                  loading="lazy"
+                  className="aspect-video w-full object-cover"
+                />
+              </div>
             </div>
           </div>
         </section>
 
-        {/* Varied Composition 3: Editorial 2-column capability breakdown (no identical card grid) */}
+        {/* Channel Ledger */}
         <section className="mx-auto max-w-6xl px-5 py-16">
-          <div className="grid grid-cols-1 gap-10 md:grid-cols-2">
-            <div className="space-y-8">
-              <div className="flex gap-4">
-                <FilmStrip size={28} style={{ color: "var(--brand-teal)" }} className="shrink-0" aria-hidden="true" />
-                <div>
-                  <h3 className="font-display text-xl font-medium">Paid + Organic creative proofing</h3>
-                  <p className="mt-1.5 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                    Thumbnails mirror to private Cloudflare R2 so CDN links never expire. Group reused creatives by content hash, tag hooks and formats with Gemini Flash, spot 3-day fatigue, and turn top organic posts into paid drafts.
-                  </p>
-                </div>
+          <div className="max-w-2xl">
+            <h2 className="font-display text-2xl font-medium md:text-3xl">
+              Every paid, organic, and offline signal in one schema
+            </h2>
+            <p className="mt-2 text-sm md:text-base" style={{ color: "var(--ink-secondary)" }}>
+              Connect APIs via OAuth, Agency System User tokens, TikTok official PKCE MCP, or forward daily CSV reports (UTF-8 and Japanese Shift-JIS) to a rotatable workspace email address.
+            </p>
+          </div>
+          <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-3">
+            {CHANNELS.map((col) => (
+              <div key={col.group} className="studio-surface p-5">
+                <h3 className="font-display text-lg font-medium">{col.group}</h3>
+                <ul className="mt-3 space-y-2 text-sm">
+                  {col.items.map((item) => (
+                    <li key={item} className="flex items-center gap-2">
+                      <CheckCircle size={16} style={{ color: "var(--brand-teal)" }} aria-hidden="true" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <div className="flex gap-4">
-                <Funnel size={28} style={{ color: "var(--brand-teal)" }} className="shrink-0" aria-hidden="true" />
-                <div>
-                  <h3 className="font-display text-xl font-medium">Zero-hallucination dynamic dashboards</h3>
-                  <p className="mt-1.5 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                    Ask for a Q4 Meta vs. TikTok creative view and receive a saved, shareable dashboard backed by verified semantic queries. Every chart exposes its exact query and attribution window.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="space-y-8">
-              <div className="flex gap-4">
-                <PlugsConnected size={28} style={{ color: "var(--accent-orange)" }} className="shrink-0" aria-hidden="true" />
-                <div>
-                  <h3 className="font-display text-xl font-medium">Bring your existing AI subscriptions</h3>
-                  <p className="mt-1.5 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                    Connect Ads Talk as a Remote MCP server in Claude, ChatGPT, or Gemini CLI. OAuth 2.1 consent pins each connection to the exact workspaces and read/draft scope you choose.
-                  </p>
-                </div>
-              </div>
-              <div className="flex gap-4">
-                <ShieldCheck size={28} style={{ color: "var(--accent-orange)" }} className="shrink-0" aria-hidden="true" />
-                <div>
-                  <h3 className="font-display text-xl font-medium">Isolated client workspaces & team invites</h3>
-                  <p className="mt-1.5 text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                    Label workspaces by client, market, or retainer. Each workspace gets its own AES-256-GCM encryption key, Durable Object agent memory, R2 prefix, and role-scoped team invitations.
-                  </p>
-                </div>
-              </div>
-            </div>
+            ))}
           </div>
         </section>
 
@@ -269,10 +319,10 @@ export function LandingPage() {
               </div>
               <div className="studio-sunken p-4 font-mono-num text-xs leading-6 lg:col-span-5">
                 <p style={{ color: "var(--ink-secondary)" }}># Deploy your own instance on Cloudflare</p>
-                <p>git clone https://github.com/your-org/ads-talk</p>
+                <p>git clone https://github.com/gabeperez/ads-talk</p>
                 <p>cd ads-talk &amp;&amp; npm install</p>
-                <p>cf d1 create ads-talk-db</p>
-                <p>cf r2 bucket create ads-talk-storage</p>
+                <p>cf d1 create --name ads-talk-db</p>
+                <p>cf r2 buckets create --name ads-talk-storage</p>
                 <p>cf deploy</p>
               </div>
             </div>

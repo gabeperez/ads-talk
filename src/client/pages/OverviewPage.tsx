@@ -17,6 +17,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { StudioChartTooltip } from "../components/StudioTooltip.tsx";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
 import { ApiError, apiFetch, formatMoney, formatNumber } from "../lib/api.ts";
 
@@ -268,7 +269,7 @@ export function OverviewPage() {
                   <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 3" />
                   <XAxis dataKey="date" tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
                   <YAxis tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
-                  <Tooltip />
+                  <Tooltip content={<StudioChartTooltip currency={data.currency} />} />
                   <Area isAnimationActive={false} type="monotone" dataKey="revenue" stroke="var(--chart-1)" fill="var(--brand-teal-tint)" strokeWidth={2} />
                   <Area isAnimationActive={false} type="monotone" dataKey="spend" stroke="var(--chart-2)" fill="var(--accent-orange-tint)" strokeWidth={2} />
                 </AreaChart>

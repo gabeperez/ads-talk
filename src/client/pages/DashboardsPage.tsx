@@ -15,8 +15,22 @@ import {
   YAxis,
 } from "recharts";
 import type { DashboardSpec } from "../../core/dashboard-spec.ts";
+import { StudioChartTooltip } from "../components/StudioTooltip.tsx";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
 import { apiFetch, formatMoney } from "../lib/api.ts";
+
+interface CreativeThumbRow {
+  id: string;
+  channel: string;
+  sourceType: "paid" | "organic";
+  title: string | null;
+  mediaType: string;
+  thumbnailUrl: string | null;
+  r2MediaKey: string | null;
+  spend: number;
+  roas: number;
+  boostCandidate: boolean;
+}
 
 interface SavedDashboard {
   id: string;
@@ -41,6 +55,7 @@ export function DashboardsPage() {
   const [params, setParams] = useSearchParams();
   const [dashboards, setDashboards] = useState<SavedDashboard[]>([]);
   const [slice, setSlice] = useState<OverviewSlice | null>(null);
+  const [creatives, setCreatives] = useState<CreativeThumbRow[]>([]);
   const [prompt, setPrompt] = useState("");
   const [generating, setGenerating] = useState(false);
   const [inspectWidgetId, setInspectWidgetId] = useState<string | null>(null);
@@ -54,12 +69,14 @@ export function DashboardsPage() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dRes, ovRes] = await Promise.all([
+      const [dRes, ovRes, crRes] = await Promise.all([
         apiFetch<{ dashboards: SavedDashboard[] }>(`/api/w/${workspace.id}/dashboards`),
         apiFetch<OverviewSlice>(`/api/w/${workspace.id}/overview?days=${days}`),
+        apiFetch<{ creatives: CreativeThumbRow[] }>(`/api/w/${workspace.id}/creatives?days=${days}`),
       ]);
       setDashboards(dRes.dashboards);
       setSlice(ovRes);
+      setCreatives(crRes.creatives);
     } finally {
       setLoading(false);
     }
@@ -249,18 +266,29 @@ export function DashboardsPage() {
 
                   {widget.type === "kpi_strip" && (
                     <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-5">
-                      {widget.metrics.map((m) => (
-                        <div key={m} className="studio-sunken p-3">
-                          <p className="text-xs capitalize" style={{ color: "var(--ink-secondary)" }}>{m}</p>
-                          <p className="mt-1 font-mono-num text-lg font-semibold">
-                            {m === "spend" || m === "revenue" || m === "cpa"
-                              ? formatMoney(slice.totals[m] || 0, slice.currency)
-                              : m === "roas" || m === "blendedMer"
-                                ? `${slice.totals[m] || 0}x`
-                                : `${slice.totals[m] || 0}`}
-                          </p>
-                        </div>
-                      ))}
+                      {widget.metrics.map((m) => {
+                        const labelMap: Record<string, string> = {
+                          spend: "Spend",
+                          revenue: "Revenue",
+                          blendedMer: "Blended MER",
+                          cpa: "CPA",
+                          roas: "ROAS",
+                          ctr: "CTR",
+                          conversions: "Conversions",
+                        };
+                        return (
+                          <div key={m} className="studio-sunken p-3">
+                            <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>{labelMap[m] || m}</p>
+                            <p className="mt-1 font-mono-num text-lg font-semibold">
+                              {m === "spend" || m === "revenue" || m === "cpa"
+                                ? formatMoney(slice.totals[m] || 0, slice.currency)
+                                : m === "roas" || m === "blendedMer"
+                                  ? `${slice.totals[m] || 0}x`
+                                  : `${slice.totals[m] || 0}`}
+                            </p>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -278,9 +306,9 @@ export function DashboardsPage() {
                             <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 3" />
                             <XAxis dataKey="date" tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
                             <YAxis tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
-                            <Tooltip />
-                            <Bar isAnimationActive={false} dataKey="primary" fill="var(--chart-1)" />
-                            {widget.secondaryMetric && <Bar isAnimationActive={false} dataKey="secondary" fill="var(--chart-2)" />}
+                            <Tooltip content={<StudioChartTooltip currency={slice.currency} />} />
+                            <Bar isAnimationActive={false} name={widget.primaryMetric} dataKey="primary" fill="var(--chart-1)" />
+                            {widget.secondaryMetric && <Bar isAnimationActive={false} name={widget.secondaryMetric} dataKey="secondary" fill="var(--chart-2)" />}
                           </BarChart>
                         ) : widget.chartKind === "line" ? (
                           <LineChart
@@ -293,10 +321,10 @@ export function DashboardsPage() {
                             <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 3" />
                             <XAxis dataKey="date" tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
                             <YAxis tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
-                            <Tooltip />
-                            <Line isAnimationActive={false} type="monotone" dataKey="primary" stroke="var(--chart-1)" strokeWidth={2} />
+                            <Tooltip content={<StudioChartTooltip currency={slice.currency} />} />
+                            <Line isAnimationActive={false} name={widget.primaryMetric} type="monotone" dataKey="primary" stroke="var(--chart-1)" strokeWidth={2} />
                             {widget.secondaryMetric && (
-                              <Line isAnimationActive={false} type="monotone" dataKey="secondary" stroke="var(--chart-2)" strokeWidth={2} />
+                              <Line isAnimationActive={false} name={widget.secondaryMetric} type="monotone" dataKey="secondary" stroke="var(--chart-2)" strokeWidth={2} />
                             )}
                           </LineChart>
                         ) : (
@@ -310,10 +338,10 @@ export function DashboardsPage() {
                             <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 3" />
                             <XAxis dataKey="date" tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
                             <YAxis tick={{ fill: "var(--ink-secondary)", fontSize: 12 }} />
-                            <Tooltip />
-                            <Area isAnimationActive={false} type="monotone" dataKey="primary" stroke="var(--chart-1)" fill="var(--brand-teal-tint)" />
+                            <Tooltip content={<StudioChartTooltip currency={slice.currency} />} />
+                            <Area isAnimationActive={false} name={widget.primaryMetric} type="monotone" dataKey="primary" stroke="var(--chart-1)" fill="var(--brand-teal-tint)" />
                             {widget.secondaryMetric && (
-                              <Area isAnimationActive={false} type="monotone" dataKey="secondary" stroke="var(--chart-2)" fill="var(--accent-orange-tint)" />
+                              <Area isAnimationActive={false} name={widget.secondaryMetric} type="monotone" dataKey="secondary" stroke="var(--chart-2)" fill="var(--accent-orange-tint)" />
                             )}
                           </AreaChart>
                         )}
@@ -350,9 +378,62 @@ export function DashboardsPage() {
                     </div>
                   )}
 
-                  {(widget.type === "creative_strip" || widget.type === "audience_breakdown") && (
+                  {widget.type === "creative_strip" && (
+                    <div className="mt-4">
+                      {creatives.length === 0 ? (
+                        <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                          Upload images or video in Creative Studio to populate this live visual strip.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                          {creatives.slice(0, widget.limit || 4).map((c) => {
+                            const mediaSrc = c.r2MediaKey
+                              ? `/api/w/${workspace.id}/media/${encodeURIComponent(c.r2MediaKey)}`
+                              : c.thumbnailUrl;
+                            return (
+                              <div key={c.id} className="studio-sunken overflow-hidden rounded-lg">
+                                <div className="aspect-[16/10] w-full overflow-hidden bg-black/5">
+                                  {mediaSrc && c.mediaType === "video" ? (
+                                    <video
+                                      src={mediaSrc}
+                                      width={320}
+                                      height={200}
+                                      muted
+                                      playsInline
+                                      preload="metadata"
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : mediaSrc ? (
+                                    <img
+                                      src={mediaSrc}
+                                      alt={c.title || "Creative thumbnail"}
+                                      width={320}
+                                      height={200}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full items-center justify-center font-mono-num text-xs uppercase" style={{ color: "var(--ink-secondary)" }}>
+                                      {c.mediaType}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="p-2.5">
+                                  <p className="truncate text-xs font-semibold">{c.title || c.id}</p>
+                                  <p className="mt-0.5 font-mono-num text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                                    {c.channel.replace("_", " ")} · {c.roas}x ROAS
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {widget.type === "audience_breakdown" && (
                     <p className="mt-3 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                      Live semantic binding ready ({widget.type}). View full interactive slice in the dedicated Creatives or Audiences tab.
+                      Live semantic binding ready (audience breakdown). Open the Audiences tab for demographic and placement pivots.
                     </p>
                   )}
                 </div>
