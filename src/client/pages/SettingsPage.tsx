@@ -1,0 +1,807 @@
+import {
+  ArrowsClockwise,
+  Copy,
+  Key,
+  PlugsConnected,
+  ShieldCheck,
+  Trash,
+  UploadSimple,
+  UserPlus,
+} from "@phosphor-icons/react";
+import { useEffect, useState } from "react";
+import { useOutletContext, useSearchParams } from "react-router-dom";
+import type { ConnectorCatalogEntry } from "../../connectors/base.ts";
+import { LabelPill } from "../components/LabelPill.tsx";
+import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
+import { ApiError, apiFetch, type WorkspaceLabel } from "../lib/api.ts";
+
+interface ConnectionItem {
+  id: string;
+  channel: string;
+  auth_mode: string;
+  status: string;
+  account_id: string;
+  account_name: string;
+  last_synced_at: string | null;
+  last_error: string | null;
+}
+
+interface MemberItem {
+  id: string;
+  email: string;
+  display_name: string;
+  role: string;
+  created_at: string;
+}
+
+interface PendingInviteItem {
+  id: string;
+  email: string;
+  role: string;
+  scope_type: string;
+  expires_at: string;
+}
+
+export function SettingsPage() {
+  const { workspace, refreshWorkspaces } = useOutletContext<WorkspaceOutletContext>();
+  const [params, setParams] = useSearchParams();
+  const activeTab = (params.get("tab") || "connections") as
+    | "connections"
+    | "team"
+    | "mcp"
+    | "guardrails";
+
+  const [connections, setConnections] = useState<ConnectionItem[]>([]);
+  const [catalog, setCatalog] = useState<ConnectorCatalogEntry[]>([]);
+  const [members, setMembers] = useState<MemberItem[]>([]);
+  const [invites, setInvites] = useState<PendingInviteItem[]>([]);
+  const [byokKeys, setByokKeys] = useState<Array<{ id: string; provider: string; label: string; key_hint: string }>>([]);
+  const [mcpTokens, setMcpTokens] = useState<Array<{ id: string; client_name: string; scope: string; allowedWorkspaceIds: string[]; last_used_at: string | null }>>([]);
+  const [mcpEndpoint, setMcpEndpoint] = useState("");
+  const [ingestDomain, setIngestDomain] = useState("ingest.gabe.social");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Connect Account form
+  const [connChannel, setConnChannel] = useState("meta_ads");
+  const [connAuthMode, setConnAuthMode] = useState("system_user");
+  const [connAccountId, setConnAccountId] = useState("");
+  const [connAccountName, setConnAccountName] = useState("");
+  const [connReadToken, setConnReadToken] = useState("");
+  const [connWriteToken, setConnWriteToken] = useState("");
+
+  // CSV upload state
+  const [csvChannel, setCsvChannel] = useState("csv_email");
+  const [csvSourceType, setCsvSourceType] = useState<"paid" | "organic" | "web" | "revenue">("revenue");
+  const [csvFile, setCsvFile] = useState<File | null>(null);
+
+  // Team Invite form
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<"admin" | "editor" | "viewer">("editor");
+  const [inviteScope, setInviteScope] = useState<"workspaces" | "label" | "all">("workspaces");
+  const [inviteLabelMatch, setInviteLabelMatch] = useState("Client");
+  const [lastInviteUrl, setLastInviteUrl] = useState<string | null>(null);
+
+  // BYOK Key form
+  const [byokProvider, setByokProvider] = useState<"anthropic" | "openai" | "gemini" | "openrouter">("gemini");
+  const [byokLabel, setByokLabel] = useState("Studio Gemini Flash");
+  const [byokSecret, setByokSecret] = useState("");
+
+  // Guardrails & Profile form
+  const [wsName, setWsName] = useState(workspace.name);
+  const [wsLabels, setWsLabels] = useState<WorkspaceLabel[]>(workspace.labels);
+  const [addLabelName, setAddLabelName] = useState("");
+  const [addLabelTone, setAddLabelTone] = useState<WorkspaceLabel["tone"]>("teal");
+  const [maxDailyBudget, setMaxDailyBudget] = useState("500");
+  const [maxChangePct, setMaxChangePct] = useState("25");
+  const [namingPattern, setNamingPattern] = useState("{YYYYQ}_{CHANNEL}_{OBJECTIVE}_{GEO}_{CREATIVE}");
+  const [utmTemplate, setUtmTemplate] = useState("utm_source={channel}&utm_medium=paid_social&utm_campaign={campaign}&utm_content={creative}");
+
+  const loadAll = async () => {
+    try {
+      const [cfg, connRes, memRes, byokRes, mcpRes, guardRes] = await Promise.all([
+        apiFetch<{ mcpEndpoint: string; ingestEmailDomain: string }>("/api/config"),
+        apiFetch<{ connections: ConnectionItem[]; catalog: ConnectorCatalogEntry[] }>(
+          `/api/w/${workspace.id}/connections`,
+        ),
+        apiFetch<{ members: MemberItem[]; pendingInvites: PendingInviteItem[] }>(
+          `/api/w/${workspace.id}/members`,
+        ),
+        apiFetch<{ keys: Array<{ id: string; provider: string; label: string; key_hint: string }> }>(
+          `/api/w/${workspace.id}/byok`,
+        ),
+        apiFetch<{ tokens: Array<{ id: string; client_name: string; scope: string; allowedWorkspaceIds: string[]; last_used_at: string | null }> }>(
+          "/api/mcp/tokens",
+        ),
+        apiFetch<{ policy: { max_daily_budget: number; max_budget_change_pct: number; naming_pattern: string; mandatory_utm_template: string } }>(
+          `/api/w/${workspace.id}/guardrails`,
+        ),
+      ]);
+      setMcpEndpoint(cfg.mcpEndpoint);
+      setIngestDomain(cfg.ingestEmailDomain);
+      setConnections(connRes.connections);
+      setCatalog(connRes.catalog);
+      setMembers(memRes.members);
+      setInvites(memRes.pendingInvites);
+      setByokKeys(byokRes.keys);
+      setMcpTokens(mcpRes.tokens);
+      setMaxDailyBudget(String(guardRes.policy.max_daily_budget));
+      setMaxChangePct(String(guardRes.policy.max_budget_change_pct));
+      setNamingPattern(guardRes.policy.naming_pattern);
+      setUtmTemplate(guardRes.policy.mandatory_utm_template);
+      setWsName(workspace.name);
+      setWsLabels(workspace.labels);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to load settings");
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, [workspace.id]);
+
+  const run = async (msg: string, fn: () => Promise<unknown>) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+      setNotice(msg);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Operation failed");
+    }
+  };
+
+  const ingestEmail = `ingest+${workspace.ingestEmailToken}@${ingestDomain}`;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display text-2xl font-medium md:text-3xl">Workspace Settings</h1>
+        <p className="mt-1 text-sm" style={{ color: "var(--ink-secondary)" }}>
+          Isolated configuration for <strong>{workspace.name}</strong>. Tokens are encrypted with this workspace&rsquo;s dedicated AES-256-GCM key.
+        </p>
+      </div>
+
+      <div role="tablist" aria-label="Settings sections" className="flex flex-wrap gap-2">
+        {[
+          { id: "connections", label: "Connections & CSV", icon: PlugsConnected },
+          { id: "team", label: "Team & Invites", icon: UserPlus },
+          { id: "mcp", label: "MCP & AI Keys", icon: Key },
+          { id: "guardrails", label: "Guardrails & Labels", icon: ShieldCheck },
+        ].map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === id}
+            onClick={() => setParams({ tab: id })}
+            className={activeTab === id ? "btn-teal" : "btn-secondary"}
+          >
+            <Icon size={16} aria-hidden="true" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {notice && (
+        <div
+          role="status"
+          className="studio-surface p-3.5 text-sm font-medium"
+          style={{
+            backgroundColor: "var(--brand-teal-tint)",
+            borderColor: "var(--brand-teal)",
+            color: "var(--brand-teal)",
+          }}
+        >
+          {notice}
+        </div>
+      )}
+      {error && (
+        <div
+          role="alert"
+          className="studio-surface p-3.5 text-sm font-medium"
+          style={{
+            backgroundColor: "var(--status-danger-tint)",
+            borderColor: "var(--status-danger)",
+            color: "var(--status-danger)",
+          }}
+        >
+          {error}
+        </div>
+      )}
+
+      {/* TAB 1: CONNECTIONS, ALL 13 CATALOG & CSV/EMAIL DROP */}
+      {activeTab === "connections" && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void run(`Connected ${connChannel}`, async () => {
+                  await apiFetch(`/api/w/${workspace.id}/connections`, {
+                    method: "POST",
+                    body: JSON.stringify({
+                      channel: connChannel,
+                      authMode: connAuthMode,
+                      accountId: connAccountId,
+                      accountName: connAccountName,
+                      readToken: connReadToken || undefined,
+                      writeToken: connWriteToken || undefined,
+                    }),
+                  });
+                  setConnAccountId("");
+                  setConnAccountName("");
+                  setConnReadToken("");
+                  setConnWriteToken("");
+                });
+              }}
+              className="studio-surface space-y-4 p-5"
+            >
+              <h2 className="font-display text-lg font-medium">Connect Channel Account</h2>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="conn-channel" className="mb-1 block text-xs font-semibold">Channel (13 Supported)</label>
+                  <select id="conn-channel" className="studio-input text-sm" value={connChannel} onChange={(e) => setConnChannel(e.target.value)}>
+                    {catalog.map((c) => (
+                      <option key={c.id} value={c.id}>{c.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="conn-mode" className="mb-1 block text-xs font-semibold">Auth Mode</label>
+                  <select id="conn-mode" className="studio-input text-sm" value={connAuthMode} onChange={(e) => setConnAuthMode(e.target.value)}>
+                    <option value="system_user">Agency System User (Day 1)</option>
+                    <option value="oauth">Platform OAuth 2.0</option>
+                    <option value="mcp_pkce">Official TikTok MCP PKCE</option>
+                    <option value="byo_token">BYO Developer Token</option>
+                    <option value="windsor">Windsor.ai API Key</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="conn-acc-id" className="mb-1 block text-xs font-semibold">Account / Property ID</label>
+                  <input id="conn-acc-id" type="text" required placeholder="e.g., act_123456 or 412908123" className="studio-input text-sm" value={connAccountId} onChange={(e) => setConnAccountId(e.target.value)} />
+                </div>
+                <div>
+                  <label htmlFor="conn-acc-name" className="mb-1 block text-xs font-semibold">Display Name</label>
+                  <input id="conn-acc-name" type="text" required placeholder="e.g., Brand US Ad Account" className="studio-input text-sm" value={connAccountName} onChange={(e) => setConnAccountName(e.target.value)} />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="conn-read-tok" className="mb-1 block text-xs font-semibold">Read Token / API Key (encrypted with workspace DEK)</label>
+                <input id="conn-read-tok" type="password" placeholder="Optional for staged setup; required for live pulls" className="studio-input text-sm" value={connReadToken} onChange={(e) => setConnReadToken(e.target.value)} />
+              </div>
+              <div>
+                <label htmlFor="conn-write-tok" className="mb-1 block text-xs font-semibold">Separate Write Token (decrypted only on Human Approval)</label>
+                <input id="conn-write-tok" type="password" placeholder="Optional; kept separate from read syncs" className="studio-input text-sm" value={connWriteToken} onChange={(e) => setConnWriteToken(e.target.value)} />
+              </div>
+              <button type="submit" className="btn-primary w-full">
+                Save Encrypted Connection
+              </button>
+            </form>
+
+            {/* CSV Upload + Spoof-Proof Cloudflare Email Worker Drop */}
+            <div className="space-y-4">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!csvFile) return;
+                  void run("CSV ingested into canonical warehouse", async () => {
+                    const form = new FormData();
+                    form.append("file", csvFile);
+                    form.append("channel", csvChannel);
+                    form.append("sourceType", csvSourceType);
+                    await apiFetch(`/api/w/${workspace.id}/ingest/csv`, { method: "POST", body: form });
+                    setCsvFile(null);
+                  });
+                }}
+                className="studio-surface space-y-3 p-5"
+              >
+                <h2 className="font-display text-lg font-medium">Upload CSV (UTF-8 &amp; Shift-JIS)</h2>
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Auto-detects Japanese Shift-JIS and UTF-8 exports for ad performance, organic social posts, or ticket/sales revenue.
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="csv-chan" className="mb-1 block text-xs font-semibold">Channel</label>
+                    <select id="csv-chan" className="studio-input text-sm" value={csvChannel} onChange={(e) => setCsvChannel(e.target.value)}>
+                      <option value="csv_email">Sales / Ticketing Revenue</option>
+                      <option value="meta_ads">Meta Ads Export</option>
+                      <option value="instagram_organic">Instagram Organic Export</option>
+                      <option value="facebook_organic">Facebook Organic Export</option>
+                      <option value="tiktok_ads">TikTok Ads Export</option>
+                      <option value="x_ads">X Ads Export</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="csv-src" className="mb-1 block text-xs font-semibold">Data Type</label>
+                    <select id="csv-src" className="studio-input text-sm" value={csvSourceType} onChange={(e) => setCsvSourceType(e.target.value as typeof csvSourceType)}>
+                      <option value="revenue">Revenue / Sales</option>
+                      <option value="paid">Paid Ads</option>
+                      <option value="organic">Organic Social</option>
+                      <option value="web">Web / GA4</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="csv-file" className="mb-1 block text-xs font-semibold">CSV File</label>
+                  <input
+                    id="csv-file"
+                    type="file"
+                    accept=".csv,text/csv"
+                    required
+                    className="studio-input text-sm"
+                    onChange={(e) => setCsvFile(e.target.files?.[0] || null)}
+                  />
+                </div>
+                <button type="submit" disabled={!csvFile} className="btn-teal w-full">
+                  <UploadSimple size={18} aria-hidden="true" />
+                  Ingest CSV into {workspace.name}
+                </button>
+              </form>
+
+              <div className="studio-surface p-5">
+                <h2 className="font-display text-base font-medium">Inbound Email Report Drop (Cloudflare Email Worker)</h2>
+                <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Forward scheduled sales or ad report emails with CSV attachments to this rotatable workspace token address:
+                </p>
+                <div className="studio-sunken mt-2 flex items-center justify-between gap-2 p-2.5 font-mono-num text-xs">
+                  <span className="truncate">{ingestEmail}</span>
+                  <button
+                    type="button"
+                    onClick={() => void navigator.clipboard.writeText(ingestEmail)}
+                    className="btn-secondary min-h-[36px] shrink-0 px-2.5 text-xs"
+                  >
+                    <Copy size={14} aria-hidden="true" /> Copy
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void run("Rotated workspace email drop token", async () => {
+                      await apiFetch(`/api/w/${workspace.id}/rotate-ingest-token`, { method: "POST" });
+                      await refreshWorkspaces();
+                    })
+                  }
+                  className="btn-secondary mt-3 text-xs"
+                >
+                  Rotate Drop Token
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Connected Accounts List */}
+          <section className="studio-surface p-5">
+            <h2 className="font-display text-lg font-medium">Active Workspace Connections</h2>
+            {connections.length === 0 ? (
+              <p className="mt-2 text-sm" style={{ color: "var(--ink-secondary)" }}>
+                No accounts connected to {workspace.name} yet.
+              </p>
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {connections.map((conn) => (
+                  <li key={conn.id} className="studio-sunken flex flex-wrap items-center justify-between gap-3 p-3.5 text-sm">
+                    <div>
+                      <p className="font-semibold">
+                        {conn.account_name}{" "}
+                        <span className="font-mono-num text-xs font-normal" style={{ color: "var(--ink-secondary)" }}>
+                          ({conn.channel} · {conn.account_id} · {conn.auth_mode})
+                        </span>
+                      </p>
+                      <p className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
+                        Status: {conn.status} · Last sync: {conn.last_synced_at ? conn.last_synced_at.slice(0, 19) : "Never"}
+                      </p>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void run(`Synced ${conn.account_name}`, () =>
+                            apiFetch(`/api/w/${workspace.id}/connections/${conn.id}/sync`, { method: "POST" }),
+                          )
+                        }
+                        className="btn-secondary text-xs"
+                      >
+                        <ArrowsClockwise size={14} aria-hidden="true" /> Sync Now
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${conn.account_name}`}
+                        onClick={() =>
+                          void run("Connection removed", () =>
+                            apiFetch(`/api/w/${workspace.id}/connections/${conn.id}`, { method: "DELETE" }),
+                          )
+                        }
+                        className="btn-secondary px-2.5"
+                      >
+                        <Trash size={14} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: TEAM MEMBERS & SCOPED INVITES */}
+      {activeTab === "team" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run(`Created invite link for ${inviteEmail}`, async () => {
+                const res = await apiFetch<{ inviteUrl: string }>(`/api/w/${workspace.id}/invites`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    email: inviteEmail,
+                    role: inviteRole,
+                    scopeType: inviteScope,
+                    scopeValues:
+                      inviteScope === "label"
+                        ? [inviteLabelMatch]
+                        : inviteScope === "workspaces"
+                          ? [workspace.id]
+                          : [],
+                  }),
+                });
+                setLastInviteUrl(res.inviteUrl);
+                setInviteEmail("");
+              });
+            }}
+            className="studio-surface space-y-4 p-5"
+          >
+            <h2 className="font-display text-lg font-medium">Invite Team Member or Client</h2>
+            <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+              Pin client stakeholders strictly to this workspace as <strong>Viewer</strong>, or invite agency buyers across workspaces sharing a Label.
+            </p>
+            <div>
+              <label htmlFor="inv-email" className="mb-1 block text-xs font-semibold">Email address</label>
+              <input id="inv-email" type="email" required className="studio-input" value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="inv-role" className="mb-1 block text-xs font-semibold">Role</label>
+                <select id="inv-role" className="studio-input text-sm" value={inviteRole} onChange={(e) => setInviteRole(e.target.value as typeof inviteRole)}>
+                  <option value="admin">Admin (Approve &amp; Manage)</option>
+                  <option value="editor">Editor (Media Buyer / Draft)</option>
+                  <option value="viewer">Viewer (Client Read-Only)</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="inv-scope" className="mb-1 block text-xs font-semibold">Workspace Scope</label>
+                <select id="inv-scope" className="studio-input text-sm" value={inviteScope} onChange={(e) => setInviteScope(e.target.value as typeof inviteScope)}>
+                  <option value="workspaces">This workspace only</option>
+                  <option value="label">All workspaces with Label</option>
+                  <option value="all">All org workspaces</option>
+                </select>
+              </div>
+            </div>
+            {inviteScope === "label" && (
+              <div>
+                <label htmlFor="inv-label" className="mb-1 block text-xs font-semibold">Matching Workspace Label</label>
+                <input id="inv-label" type="text" required className="studio-input" value={inviteLabelMatch} onChange={(e) => setInviteLabelMatch(e.target.value)} />
+              </div>
+            )}
+            <button type="submit" className="btn-primary w-full">
+              <UserPlus size={18} aria-hidden="true" />
+              Generate Scoped Invite Link
+            </button>
+
+            {lastInviteUrl && (
+              <div className="studio-sunken space-y-2 p-3 text-xs">
+                <p className="font-semibold">Single-use 72h Invite URL</p>
+                <p className="break-all font-mono-num" style={{ color: "var(--ink-secondary)" }}>{lastInviteUrl}</p>
+                <button type="button" onClick={() => void navigator.clipboard.writeText(lastInviteUrl)} className="btn-secondary text-xs">
+                  <Copy size={14} aria-hidden="true" /> Copy Invite Link
+                </button>
+              </div>
+            )}
+          </form>
+
+          <div className="space-y-4">
+            <section className="studio-surface p-5">
+              <h2 className="font-display text-lg font-medium">Workspace Members ({members.length})</h2>
+              <ul className="mt-3 space-y-2">
+                {members.map((m) => (
+                  <li key={m.id} className="studio-sunken flex items-center justify-between gap-3 p-3 text-sm">
+                    <div>
+                      <p className="font-semibold">{m.display_name}</p>
+                      <p className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
+                        {m.email} · {m.role}
+                      </p>
+                    </div>
+                    {m.role !== "owner" && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void run(`Revoked access for ${m.email}`, () =>
+                            apiFetch(`/api/w/${workspace.id}/members/${m.id}`, { method: "DELETE" }),
+                          )
+                        }
+                        className="btn-danger min-h-[38px] px-3 text-xs"
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <section className="studio-surface p-5">
+              <h2 className="font-display text-base font-medium">Pending Invitations ({invites.length})</h2>
+              {invites.length === 0 ? (
+                <p className="mt-2 text-xs" style={{ color: "var(--ink-secondary)" }}>No pending invitations.</p>
+              ) : (
+                <ul className="mt-3 space-y-2">
+                  {invites.map((inv) => (
+                    <li key={inv.id} className="studio-sunken flex items-center justify-between gap-2 p-3 text-xs">
+                      <div>
+                        <p className="font-semibold">{inv.email}</p>
+                        <p className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                          {inv.role} · {inv.scope_type} · expires {inv.expires_at.slice(0, 10)}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void run("Revoked pending invite", () =>
+                            apiFetch(`/api/w/${workspace.id}/invites/${inv.id}`, { method: "DELETE" }),
+                          )
+                        }
+                        className="btn-secondary min-h-[36px] px-2.5 text-xs"
+                      >
+                        Revoke
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: REMOTE MCP (CLAUDE/CHATGPT/GEMINI) & BYOK KEYS */}
+      {activeTab === "mcp" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <section className="studio-surface space-y-4 p-5">
+            <h2 className="font-display text-lg font-medium">Connect Your Existing AI Subscriptions</h2>
+            <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
+              Add this Streamable HTTP Remote MCP URL to <strong>Claude Custom Connectors</strong>, <strong>ChatGPT MCP Connectors</strong>, or <strong>Gemini CLI</strong>. During OAuth 2.1 login, you select the exact workspaces that AI client may access.
+            </p>
+            <div className="studio-sunken flex items-center justify-between gap-2 p-3 font-mono-num text-xs">
+              <span className="truncate">{mcpEndpoint}</span>
+              <button
+                type="button"
+                onClick={() => void navigator.clipboard.writeText(mcpEndpoint)}
+                className="btn-secondary min-h-[36px] shrink-0 px-2.5 text-xs"
+              >
+                <Copy size={14} aria-hidden="true" /> Copy URL
+              </button>
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold">Active MCP OAuth Tokens ({mcpTokens.length})</h3>
+              {mcpTokens.length === 0 ? (
+                <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  No external LLM clients connected yet.
+                </p>
+              ) : (
+                <ul className="mt-2 space-y-2">
+                  {mcpTokens.map((t) => (
+                    <li key={t.id} className="studio-sunken flex items-center justify-between gap-2 p-3 text-xs">
+                      <div>
+                        <p className="font-semibold">{t.client_name} ({t.scope})</p>
+                        <p className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                          Pinned to {t.allowedWorkspaceIds.length} workspace(s)
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void run("Revoked MCP OAuth token", () =>
+                            apiFetch(`/api/mcp/tokens/${t.id}`, { method: "DELETE" }),
+                          )
+                        }
+                        className="btn-danger min-h-[36px] px-2.5 text-xs"
+                      >
+                        Revoke
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </section>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run(`Saved encrypted ${byokProvider} API key`, async () => {
+                await apiFetch(`/api/w/${workspace.id}/byok`, {
+                  method: "POST",
+                  body: JSON.stringify({ provider: byokProvider, label: byokLabel, apiKey: byokSecret }),
+                });
+                setByokSecret("");
+              });
+            }}
+            className="studio-surface space-y-4 p-5"
+          >
+            <h2 className="font-display text-lg font-medium">BYOK LLM Keys (Background Tagging &amp; In-App)</h2>
+            <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+              Used for Gemini Flash creative auto-tagging and optional in-app AI Gateway routing. Encrypted with this workspace&rsquo;s DEK.
+            </p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="byok-prov" className="mb-1 block text-xs font-semibold">Provider</label>
+                <select id="byok-prov" className="studio-input text-sm" value={byokProvider} onChange={(e) => setByokProvider(e.target.value as typeof byokProvider)}>
+                  <option value="gemini">Google Gemini (Vision Tagger)</option>
+                  <option value="anthropic">Anthropic Claude</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="openrouter">OpenRouter</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="byok-lbl" className="mb-1 block text-xs font-semibold">Label</label>
+                <input id="byok-lbl" type="text" required className="studio-input text-sm" value={byokLabel} onChange={(e) => setByokLabel(e.target.value)} />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="byok-sec" className="mb-1 block text-xs font-semibold">API Key</label>
+              <input id="byok-sec" type="password" required placeholder="Paste API key..." className="studio-input text-sm" value={byokSecret} onChange={(e) => setByokSecret(e.target.value)} />
+            </div>
+            <button type="submit" className="btn-teal w-full">Save Encrypted Key</button>
+
+            {byokKeys.length > 0 && (
+              <ul className="space-y-2 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
+                {byokKeys.map((k) => (
+                  <li key={k.id} className="studio-sunken flex items-center justify-between p-2.5 text-xs">
+                    <span>
+                      <strong>{k.provider}</strong> ({k.label}) · <code className="font-mono-num">{k.key_hint}</code>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${k.provider} key`}
+                      onClick={() =>
+                        void run("Removed BYOK key", () =>
+                          apiFetch(`/api/w/${workspace.id}/byok/${k.id}`, { method: "DELETE" }),
+                        )
+                      }
+                      className="btn-secondary min-h-[34px] px-2"
+                    >
+                      <Trash size={14} aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* TAB 4: GUARDRAILS & LABELED WORKSPACE PROFILE */}
+      {activeTab === "guardrails" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run("Updated workspace profile and labels", async () => {
+                await apiFetch(`/api/w/${workspace.id}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ name: wsName, labels: wsLabels }),
+                });
+                await refreshWorkspaces();
+              });
+            }}
+            className="studio-surface space-y-4 p-5"
+          >
+            <h2 className="font-display text-lg font-medium">Workspace Profile &amp; Labels</h2>
+            <div>
+              <label htmlFor="ws-edit-name" className="mb-1 block text-xs font-semibold">Workspace Name</label>
+              <input id="ws-edit-name" type="text" required className="studio-input" value={wsName} onChange={(e) => setWsName(e.target.value)} />
+            </div>
+            <div>
+              <p className="mb-1.5 text-xs font-semibold">Active Labels</p>
+              <div className="flex flex-wrap gap-2">
+                {wsLabels.map((lbl) => (
+                  <span key={lbl.name} className="inline-flex items-center gap-1">
+                    <LabelPill label={lbl} />
+                    <button
+                      type="button"
+                      aria-label={`Remove label ${lbl.name}`}
+                      onClick={() => setWsLabels((prev) => prev.filter((x) => x.name !== lbl.name))}
+                      className="text-xs underline"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      &times;
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div className="mt-3 flex gap-2">
+                <label htmlFor="add-lbl" className="sr-only">New label name</label>
+                <input
+                  id="add-lbl"
+                  type="text"
+                  placeholder="Add label (e.g., Retainer, JP)"
+                  className="studio-input flex-1 text-sm"
+                  value={addLabelName}
+                  onChange={(e) => setAddLabelName(e.target.value)}
+                />
+                <label htmlFor="add-lbl-tone" className="sr-only">New label color</label>
+                <select
+                  id="add-lbl-tone"
+                  className="studio-input w-28 text-sm"
+                  value={addLabelTone}
+                  onChange={(e) => setAddLabelTone(e.target.value as WorkspaceLabel["tone"])}
+                >
+                  <option value="teal">Teal</option>
+                  <option value="orange">Orange</option>
+                  <option value="ochre">Ochre</option>
+                  <option value="plum">Plum</option>
+                  <option value="stone">Stone</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!addLabelName.trim()) return;
+                    setWsLabels((prev) => [...prev, { name: addLabelName.trim(), tone: addLabelTone }]);
+                    setAddLabelName("");
+                  }}
+                  className="btn-secondary"
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+            <button type="submit" className="btn-teal w-full">Save Profile &amp; Labels</button>
+          </form>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run("Updated spend caps and naming guardrails", () =>
+                apiFetch(`/api/w/${workspace.id}/guardrails`, {
+                  method: "PATCH",
+                  body: JSON.stringify({
+                    maxDailyBudget: Number(maxDailyBudget),
+                    maxBudgetChangePct: Number(maxChangePct),
+                    namingPattern,
+                    mandatoryUtmTemplate: utmTemplate,
+                  }),
+                }),
+              );
+            }}
+            className="studio-surface space-y-4 p-5"
+          >
+            <h2 className="font-display text-lg font-medium">Spend Caps &amp; Campaign Guardrails</h2>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="guard-max-day" className="mb-1 block text-xs font-semibold">Max Daily Budget ({workspace.currency})</label>
+                <input id="guard-max-day" type="number" min="1" required className="studio-input" value={maxDailyBudget} onChange={(e) => setMaxDailyBudget(e.target.value)} />
+              </div>
+              <div>
+                <label htmlFor="guard-max-pct" className="mb-1 block text-xs font-semibold">Max Single-Edit Increase (%)</label>
+                <input id="guard-max-pct" type="number" min="1" max="200" required className="studio-input" value={maxChangePct} onChange={(e) => setMaxChangePct(e.target.value)} />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="guard-name" className="mb-1 block text-xs font-semibold">Standardized Naming Convention</label>
+              <input id="guard-name" type="text" required className="studio-input font-mono-num text-xs" value={namingPattern} onChange={(e) => setNamingPattern(e.target.value)} />
+            </div>
+            <div>
+              <label htmlFor="guard-utm" className="mb-1 block text-xs font-semibold">Mandatory UTM Template</label>
+              <input id="guard-utm" type="text" required className="studio-input font-mono-num text-xs" value={utmTemplate} onChange={(e) => setUtmTemplate(e.target.value)} />
+            </div>
+            <button type="submit" className="btn-primary w-full">Save Guardrail Policy</button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

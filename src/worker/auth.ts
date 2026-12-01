@@ -1,0 +1,168 @@
+import type { Context, Next } from "hono";
+import { EnvelopeVault, sha256Hex } from "../core/crypto.ts";
+import type { EnvBindings } from "../core/types.ts";
+import { AccessDeniedError, WorkspaceDB } from "../core/workspace-db.ts";
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+}
+
+export const SESSION_COOKIE = "adstalk_session";
+
+// Redacts sensitive fields before structured logging.
+export function redactForLog(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(redactForLog);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const lower = k.toLowerCase();
+    if (
+      lower.includes("token") ||
+      lower.includes("secret") ||
+      lower.includes("password") ||
+      lower.includes("authorization") ||
+      lower.includes("apikey") ||
+      lower.includes("api_key") ||
+      lower.includes("cookie")
+    ) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = redactForLog(v);
+    }
+  }
+  return out;
+}
+
+export function getVault(env: EnvBindings, reqUrl?: string): EnvelopeVault {
+  const isLocal = Boolean(
+    reqUrl?.startsWith("http://localhost") ||
+      reqUrl?.startsWith("http://127.0.0.1") ||
+      env.APP_BASE_URL?.startsWith("http://localhost"),
+  );
+  const kek =
+    env.MASTER_KEK_V1 ||
+    (isLocal ? "local-dev-only-master-kek-never-use-in-prod-32b" : "");
+  if (!kek) {
+    throw new Error("MASTER_KEK_V1 secret is not configured in Cloudflare Workers Secrets");
+  }
+  return new EnvelopeVault(kek, env.MASTER_KEK_VERSION || "v1");
+}
+
+export function parseCookie(header: string | undefined, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return decodeURIComponent(rest.join("="));
+  }
+  return null;
+}
+
+export function buildSessionCookie(token: string, isSecure: boolean, maxAgeSec = 60 * 60 * 24 * 14): string {
+  const attrs = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecure) attrs.push("Secure");
+  return attrs.join("; ");
+}
+
+export function clearSessionCookie(isSecure: boolean): string {
+  const attrs = [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
+  if (isSecure) attrs.push("Secure");
+  return attrs.join("; ");
+}
+
+export async function getSessionUser(c: Context<{ Bindings: EnvBindings }>): Promise<AuthUser | null> {
+  const rawToken = parseCookie(c.req.header("cookie"), SESSION_COOKIE);
+  if (!rawToken) return null;
+  const tokenHash = await sha256Hex(rawToken);
+  const now = new Date().toISOString();
+
+  const row = await c.env.DB.prepare(
+    `SELECT u.id, u.email, u.display_name
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ?`,
+  )
+    .bind(tokenHash, now)
+    .first<{ id: string; email: string; display_name: string }>();
+
+  if (!row) return null;
+  return { id: row.id, email: row.email, displayName: row.display_name };
+}
+
+export async function requireUser(c: Context<{ Bindings: EnvBindings }>): Promise<AuthUser> {
+  const user = await getSessionUser(c);
+  if (!user) {
+    throw new AccessDeniedError("Authentication required");
+  }
+  return user;
+}
+
+export async function openWorkspaceForUser(
+  c: Context<{ Bindings: EnvBindings }>,
+  workspaceId: string,
+): Promise<{ user: AuthUser; wdb: WorkspaceDB }> {
+  const user = await requireUser(c);
+  const wdb = await WorkspaceDB.open(c.env.DB, {
+    userId: user.id,
+    userEmail: user.email,
+    workspaceId,
+    actorClient: "web",
+  });
+  return { user, wdb };
+}
+
+export async function verifyTurnstile(env: EnvBindings, token: string | undefined, ip: string | undefined): Promise<boolean> {
+  if (!env.TURNSTILE_SECRET_KEY) return true; // Local dev / self-host without Turnstile
+  if (!token) return false;
+  const form = new URLSearchParams();
+  form.set("secret", env.TURNSTILE_SECRET_KEY);
+  form.set("response", token);
+  if (ip) form.set("remoteip", ip);
+  const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    method: "POST",
+    body: form,
+  });
+  const json = (await res.json()) as { success?: boolean };
+  return Boolean(json.success);
+}
+
+export async function securityHeadersMiddleware(c: Context<{ Bindings: EnvBindings }>, next: Next) {
+  await next();
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("X-Frame-Options", "DENY");
+  c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+  c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (c.req.url.startsWith("https://")) {
+    c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+}
+
+export async function csrfOriginCheck(c: Context<{ Bindings: EnvBindings }>, next: Next) {
+  const method = c.req.method.toUpperCase();
+  const path = new URL(c.req.url).pathname;
+  // Exempt OAuth/MCP/Legal webhook endpoints that accept bearer tokens or external POSTs.
+  if (
+    ["GET", "HEAD", "OPTIONS"].includes(method) ||
+    path.startsWith("/mcp") ||
+    path.startsWith("/oauth/") ||
+    path.startsWith("/api/legal/")
+  ) {
+    return next();
+  }
+  const origin = c.req.header("origin");
+  if (origin) {
+    const requestOrigin = new URL(c.req.url).origin;
+    const configuredOrigin = c.env.APP_BASE_URL ? new URL(c.env.APP_BASE_URL).origin : requestOrigin;
+    if (origin !== requestOrigin && origin !== configuredOrigin) {
+      return c.json({ error: "Cross-origin request blocked by CSRF policy" }, 403);
+    }
+  }
+  return next();
+}
