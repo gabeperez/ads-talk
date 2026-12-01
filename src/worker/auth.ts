@@ -147,11 +147,15 @@ export async function securityHeadersMiddleware(c: Context<{ Bindings: EnvBindin
 export async function csrfOriginCheck(c: Context<{ Bindings: EnvBindings }>, next: Next) {
   const method = c.req.method.toUpperCase();
   const path = new URL(c.req.url).pathname;
-  // Exempt OAuth/MCP/Legal webhook endpoints that accept bearer tokens or external POSTs.
+  // Exempt endpoints that external clients call server-to-server with bearer tokens or client
+  // credentials (never cookies). The cookie-authenticated consent POST (/oauth/authorize) is NOT
+  // exempt and additionally carries a session-bound CSRF token.
   if (
     ["GET", "HEAD", "OPTIONS"].includes(method) ||
-    path.startsWith("/mcp") ||
-    path.startsWith("/oauth/") ||
+    path === "/mcp" ||
+    path === "/oauth/token" ||
+    path === "/oauth/register" ||
+    path === "/oauth/revoke" ||
     path.startsWith("/api/legal/")
   ) {
     return next();
