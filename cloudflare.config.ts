@@ -26,6 +26,7 @@ export default defineConfig({
       ASSETS: bindings.assets(),
       DB: bindings.d1({
         name: "ads-talk-db",
+        id: process.env.CLOUDFLARE_D1_ID || "9c0f1f0b-10fe-46a1-bfff-429d4cc34d31",
       }),
       STORAGE: bindings.r2({
         name: "ads-talk-storage",
