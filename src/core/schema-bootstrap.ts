@@ -3,6 +3,7 @@ import migration0002 from "../../migrations/0002_platform_oauth.sql?raw";
 import migration0003 from "../../migrations/0003_sync_foundation.sql?raw";
 import migration0004 from "../../migrations/0004_mcp_oauth_hardening.sql?raw";
 import migration0005 from "../../migrations/0005_campaign_execution.sql?raw";
+import migration0006 from "../../migrations/0006_account_lifecycle.sql?raw";
 import migration0007 from "../../migrations/0007_fx_native_currency.sql?raw";
 
 // Ordered list of every migration. New migrations must be appended here as well as
@@ -13,6 +14,7 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   { name: "0003_sync_foundation.sql", sql: migration0003 },
   { name: "0004_mcp_oauth_hardening.sql", sql: migration0004 },
   { name: "0005_campaign_execution.sql", sql: migration0005 },
+  { name: "0006_account_lifecycle.sql", sql: migration0006 },
   { name: "0007_fx_native_currency.sql", sql: migration0007 },
 ];
 

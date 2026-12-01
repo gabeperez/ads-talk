@@ -1,5 +1,8 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 
+// "Ads Talk <noreply@example.com>" or a bare address; the binding allowlist takes the bare address.
+const EMAIL_FROM_ADDRESS = (process.env.EMAIL_FROM || "").match(/<([^>]+)>/)?.[1] || process.env.EMAIL_FROM || "";
+
 export default defineConfig({
   worker: {
     name: "ads-talk",
@@ -47,6 +50,20 @@ export default defineConfig({
       MASTER_KEK_VERSION: bindings.text("v1"),
       MASTER_KEK_V1: bindings.secret(),
       SESSION_SECRET: bindings.secret(),
+      // Transactional email via Cloudflare Email Service. The sender domain must be onboarded
+      // (Compute > Email Service > Email Sending). Mail is skipped while EMAIL_FROM is empty.
+      EMAIL: bindings.sendEmail(
+        EMAIL_FROM_ADDRESS ? { allowedSenderAddresses: [EMAIL_FROM_ADDRESS] } : {},
+      ),
+      EMAIL_FROM: bindings.text(process.env.EMAIL_FROM || ""),
+      // Rate limiters. Namespace IDs must be unique within the Cloudflare account.
+      RL_LOGIN_IP: bindings.rateLimit({ namespace: "7301", simple: { limit: 10, period: 60 } }),
+      RL_LOGIN_EMAIL: bindings.rateLimit({ namespace: "7302", simple: { limit: 5, period: 60 } }),
+      RL_SIGNUP: bindings.rateLimit({ namespace: "7303", simple: { limit: 5, period: 60 } }),
+      RL_ACCOUNT_EMAIL: bindings.rateLimit({ namespace: "7304", simple: { limit: 3, period: 60 } }),
+      RL_OAUTH: bindings.rateLimit({ namespace: "7305", simple: { limit: 30, period: 60 } }),
+      RL_MCP: bindings.rateLimit({ namespace: "7306", simple: { limit: 120, period: 60 } }),
+      RL_SHARE: bindings.rateLimit({ namespace: "7307", simple: { limit: 10, period: 60 } }),
     },
     exports: {
       WorkspaceAgent: exports.durableObject({

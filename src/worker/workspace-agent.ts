@@ -103,6 +103,13 @@ export class WorkspaceAgent extends DurableObject<EnvBindings> {
       return Response.json({ alerts: rows });
     }
 
+    if (request.method === "POST" && url.pathname === "/purge") {
+      // Workspace deleted: drop all stored chat history and alerts for good.
+      for (const ws of this.ctx.getWebSockets()) ws.close(4004, "Workspace deleted");
+      await this.ctx.storage.deleteAll();
+      return Response.json({ ok: true });
+    }
+
     if (request.method === "POST" && url.pathname === "/revoke-user") {
       const body = (await request.json()) as { userId: string };
       // Close any open WebSockets tagged with the revoked user immediately.

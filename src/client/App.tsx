@@ -5,7 +5,15 @@ import { trackPageView } from "./lib/analytics.ts";
 import { apiFetch, type AuthUser, type WorkspaceSummary } from "./lib/api.ts";
 import { ApprovalsPage } from "./pages/ApprovalsPage.tsx";
 import { AudiencesPage } from "./pages/AudiencesPage.tsx";
-import { InviteAcceptPage, LoginPage, SignupPage } from "./pages/AuthPages.tsx";
+import { AccountPage } from "./pages/AccountPage.tsx";
+import {
+  ForgotPasswordPage,
+  InviteAcceptPage,
+  LoginPage,
+  ResetPasswordPage,
+  SignupPage,
+  VerifyEmailPage,
+} from "./pages/AuthPages.tsx";
 import { CreativesPage } from "./pages/CreativesPage.tsx";
 import { DashboardsPage } from "./pages/DashboardsPage.tsx";
 import { LandingPage } from "./pages/LandingPage.tsx";
@@ -69,6 +77,27 @@ export function App() {
       <Route path="/login" element={<LoginPage onAuthSuccess={loadSession} />} />
       <Route path="/signup" element={<SignupPage onAuthSuccess={loadSession} />} />
       <Route path="/invite/:token" element={<InviteAcceptPage onAuthSuccess={loadSession} />} />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
+      <Route path="/verify-email" element={<VerifyEmailPage onVerified={loadSession} />} />
+      <Route
+        path="/account"
+        element={
+          user ? (
+            <AccountPage
+              user={user}
+              workspaces={workspaces}
+              refreshSession={loadSession}
+              onAccountDeleted={() => {
+                setUser(null);
+                setWorkspaces([]);
+              }}
+            />
+          ) : (
+            <Navigate to="/login?next=/account" replace />
+          )
+        }
+      />
       <Route path="/share/:shareToken" element={<SharedDashboardPage />} />
 
       <Route

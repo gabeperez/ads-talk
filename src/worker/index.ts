@@ -1,4 +1,4 @@
-import { Hono, type Context } from "hono";
+import { type Context, Hono, type Next } from "hono";
 import { z } from "zod";
 import { CONNECTOR_CATALOG, getConnectorMeta } from "../connectors/base.ts";
 import {
@@ -38,17 +38,36 @@ import { ensureD1Schema } from "../core/schema-bootstrap.ts";
 import type { ChannelId, EnvBindings, WorkspaceLabel, WorkspaceRole } from "../core/types.ts";
 import { AccessDeniedError, NotFoundError, WorkspaceDB } from "../core/workspace-db.ts";
 import {
+  clearLoginFailures,
+  consumeAccountToken,
+  deleteConnectionsForPlatformUser,
+  deleteUserAccount,
+  deleteWorkspaceCompletely,
+  EMAIL_VERIFY_TTL_MS,
+  getDummyPasswordHash,
+  getLoginFailureCount,
+  issueAccountToken,
+  LOGIN_FAILURES_BEFORE_CAPTCHA,
+  parseMetaSignedRequest,
+  PASSWORD_RESET_TTL_MS,
+  recordLoginFailure,
+} from "./accounts.ts";
+import {
   buildSessionCookie,
   clearSessionCookie,
   csrfOriginCheck,
+  getSessionTokenHash,
   getSessionUser,
   getVault,
   openWorkspaceForUser,
+  parseCookie,
   requireUser,
   securityHeadersMiddleware,
   verifyTurnstile,
 } from "./auth.ts";
 import { handleInboundEmail } from "./email-handler.ts";
+import { inviteEmail, isMailerConfigured, passwordResetEmail, sendMail, verifyEmailMessage } from "./mailer.ts";
+import { rateLimitMiddleware } from "./rate-limit.ts";
 import {
   getBaseUrl,
   handleAuthorizationServerMetadata,
@@ -96,12 +115,60 @@ app.use("*", async (c, next) => {
 
 app.use("*", securityHeadersMiddleware);
 app.use("*", csrfOriginCheck);
+app.use("*", rateLimitMiddleware);
 app.use("*", async (c, next) => {
   if (c.env.DB) {
     await ensureD1Schema(c.env.DB);
   }
   return next();
 });
+
+// Connecting ad platforms and approving or activating spend need a confirmed email address.
+// The gate only applies once email delivery is configured, otherwise nobody could confirm.
+const requireVerifiedEmail = async (c: Context<{ Bindings: EnvBindings }>, next: Next) => {
+  if (c.req.method !== "POST" || !isMailerConfigured(c.env)) return next();
+  const user = await getSessionUser(c);
+  if (user && !user.emailVerified) {
+    return c.json(
+      {
+        error: "Confirm your email address first. Use the link we sent you, or resend it from the banner.",
+        code: "email_unverified",
+      },
+      403,
+    );
+  }
+  return next();
+};
+app.use("/api/w/:wsId/oauth/:provider/start", requireVerifiedEmail);
+app.use("/api/w/:wsId/plans/:planId/approve", requireVerifiedEmail);
+app.use("/api/w/:wsId/plans/:planId/activate", requireVerifiedEmail);
+
+// Runs work after the response when a Worker execution context exists, inline otherwise (tests).
+function runInBackground(c: Context<{ Bindings: EnvBindings }>, work: Promise<unknown>) {
+  const guarded = work.catch((err) =>
+    console.error(JSON.stringify({ level: "error", message: "background task failed", error: String(err) })),
+  );
+  try {
+    c.executionCtx.waitUntil(guarded);
+  } catch {
+    return guarded;
+  }
+  return Promise.resolve();
+}
+
+function waitUntilFor(c: Context<{ Bindings: EnvBindings }>): ((p: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return (p) => ctx.waitUntil(p);
+  } catch {
+    return undefined;
+  }
+}
+
+async function sendVerificationEmail(c: Context<{ Bindings: EnvBindings }>, userId: string, email: string) {
+  const raw = await issueAccountToken(c.env.DB, userId, "email_verify", EMAIL_VERIFY_TTL_MS);
+  return sendMail(c.env, verifyEmailMessage(email, `${getBaseUrl(c)}/api/auth/link/verify?token=${encodeURIComponent(raw)}`));
+}
 
 app.onError((err, c) => {
   if (err instanceof AccessDeniedError) {
@@ -149,13 +216,104 @@ app.get("/api/config", (c) => {
   });
 });
 
-// Meta App Review required Data Deletion Callback
+async function readSignedRequest(c: Context<{ Bindings: EnvBindings }>): Promise<string | null> {
+  const type = c.req.header("content-type") || "";
+  try {
+    if (type.includes("application/json")) {
+      const body = (await c.req.json()) as { signed_request?: unknown };
+      return typeof body.signed_request === "string" ? body.signed_request : null;
+    }
+    const form = await c.req.parseBody();
+    return typeof form.signed_request === "string" ? form.signed_request : null;
+  } catch {
+    return null;
+  }
+}
+
+// Meta Data Deletion Callback: verifies signed_request, deletes every connection that Meta user
+// authorized (credentials included), and returns a status URL plus confirmation code.
 app.post("/api/legal/meta-data-deletion", async (c) => {
-  const confirmationCode = `del_${randomToken(12)}`;
-  const base = getBaseUrl(c);
+  if (!c.env.META_APP_SECRET) return c.json({ error: "Meta app secret is not configured" }, 503);
+  const parsed = await parseMetaSignedRequest(await readSignedRequest(c), c.env.META_APP_SECRET);
+  if (!parsed.ok) return c.json({ error: `Invalid signed_request (${parsed.reason})` }, 400);
+
+  const confirmationCode = createId().toUpperCase().slice(0, 20);
+  const requestId = createId("ddr");
+  const userHash = await sha256Hex(`meta:${parsed.payload.user_id}`);
+  await c.env.DB.prepare(
+    `INSERT INTO data_deletion_requests (id, provider, confirmation_code, platform_user_hash, status) VALUES (?, 'meta', ?, ?, 'received')`,
+  )
+    .bind(requestId, confirmationCode, userHash)
+    .run();
+
+  try {
+    const deleted = await deleteConnectionsForPlatformUser(
+      c.env.DB,
+      "meta",
+      parsed.payload.user_id,
+      "Meta data deletion request",
+    );
+    await c.env.DB.prepare(
+      `UPDATE data_deletion_requests SET status = 'completed', connections_deleted = ?, completed_at = ? WHERE id = ?`,
+    )
+      .bind(deleted, new Date().toISOString(), requestId)
+      .run();
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", message: "meta data deletion failed", requestId, error: String(err) }));
+    await c.env.DB.prepare(`UPDATE data_deletion_requests SET status = 'failed', detail = ? WHERE id = ?`)
+      .bind("Deletion hit an error and will be retried by an operator.", requestId)
+      .run();
+  }
+
   return c.json({
-    url: `${base}/data-deletion?code=${confirmationCode}`,
+    url: `${getBaseUrl(c)}/data-deletion?code=${confirmationCode}`,
     confirmation_code: confirmationCode,
+  });
+});
+
+// Meta Deauthorize Callback: the person removed the app on Facebook, so the stored tokens are
+// dead. Remove those connections and their credentials.
+app.post("/api/legal/meta-deauthorize", async (c) => {
+  if (!c.env.META_APP_SECRET) return c.json({ error: "Meta app secret is not configured" }, 503);
+  const parsed = await parseMetaSignedRequest(await readSignedRequest(c), c.env.META_APP_SECRET);
+  if (!parsed.ok) return c.json({ error: `Invalid signed_request (${parsed.reason})` }, 400);
+  const removed = await deleteConnectionsForPlatformUser(
+    c.env.DB,
+    "meta",
+    parsed.payload.user_id,
+    "the person removed Ads Talk from their Facebook settings",
+  );
+  return c.json({ ok: true, removed });
+});
+
+// Public status for the /data-deletion?code= page. Codes are random and unguessable.
+app.get("/api/legal/data-deletion/:code", async (c) => {
+  const code = c.req.param("code").trim().toUpperCase();
+  if (!/^[A-Z0-9]{8,40}$/.test(code)) return c.json({ error: "Unknown confirmation code" }, 404);
+  const row = await c.env.DB.prepare(
+    `SELECT provider, status, connections_deleted, detail, created_at, completed_at
+     FROM data_deletion_requests WHERE confirmation_code = ?`,
+  )
+    .bind(code)
+    .first<{
+      provider: string;
+      status: string;
+      connections_deleted: number;
+      detail: string | null;
+      created_at: string;
+      completed_at: string | null;
+    }>();
+  if (!row) return c.json({ error: "Unknown confirmation code" }, 404);
+  return c.json({
+    request: {
+      confirmationCode: code,
+      provider: row.provider,
+      status: row.status,
+      connectionsDeleted: row.connections_deleted,
+      detail: row.detail,
+      requestedAt: row.created_at,
+      completedAt: row.completed_at,
+    },
   });
 });
 
@@ -238,11 +396,17 @@ app.post("/api/auth/signup", async (c) => {
     .bind(createId("ses"), tokenHash, userId, expiresAt)
     .run();
 
+  const verificationEmailQueued = isMailerConfigured(c.env);
+  if (verificationEmailQueued) {
+    await runInBackground(c, sendVerificationEmail(c, userId, email));
+  }
+
   c.header("Set-Cookie", buildSessionCookie(rawSession, c.req.url.startsWith("https://")));
   return c.json(
     {
-      user: { id: userId, email, displayName: body.displayName.trim() },
+      user: { id: userId, email, displayName: body.displayName.trim(), emailVerified: false },
       defaultWorkspaceId,
+      verificationEmailQueued,
     },
     201,
   );
@@ -252,18 +416,47 @@ app.post("/api/auth/login", async (c) => {
   const body = z
     .object({
       email: z.string().email(),
-      password: z.string().min(1),
+      password: z.string().min(1).max(256),
+      turnstileToken: z.string().optional(),
     })
     .parse(await c.req.json());
 
   const email = body.email.trim().toLowerCase();
-  const user = await c.env.DB.prepare(`SELECT id, email, password_hash, display_name FROM users WHERE email = ?`)
-    .bind(email)
-    .first<{ id: string; email: string; password_hash: string; display_name: string }>();
+  const captchaEnabled = Boolean(c.env.TURNSTILE_SECRET_KEY);
 
-  if (!user || !(await verifyPassword(body.password, user.password_hash))) {
-    return c.json({ error: "Invalid email or password" }, 401);
+  // After repeated failures for this email, require a Turnstile check before trying the password.
+  const failures = captchaEnabled ? await getLoginFailureCount(c.env.DB, email) : 0;
+  if (failures >= LOGIN_FAILURES_BEFORE_CAPTCHA) {
+    const human = body.turnstileToken
+      ? await verifyTurnstile(c.env, body.turnstileToken, c.req.header("cf-connecting-ip"))
+      : false;
+    if (!human) {
+      return c.json({ error: "Complete the human check to keep signing in.", captchaRequired: true }, 401);
+    }
   }
+
+  const user = await c.env.DB.prepare(
+    `SELECT id, email, password_hash, display_name, email_verified_at FROM users WHERE email = ? AND deleted_at IS NULL`,
+  )
+    .bind(email)
+    .first<{ id: string; email: string; password_hash: string; display_name: string; email_verified_at: string | null }>();
+
+  // Always run PBKDF2 so response time does not reveal whether the account exists.
+  const passwordOk = user
+    ? await verifyPassword(body.password, user.password_hash)
+    : (await verifyPassword(body.password, await getDummyPasswordHash()), false);
+
+  if (!user || !passwordOk) {
+    if (captchaEnabled) await recordLoginFailure(c.env.DB, email);
+    return c.json(
+      {
+        error: "Invalid email or password",
+        captchaRequired: captchaEnabled && failures + 1 >= LOGIN_FAILURES_BEFORE_CAPTCHA,
+      },
+      401,
+    );
+  }
+  if (captchaEnabled && failures > 0) await clearLoginFailures(c.env.DB, email);
 
   const rawSession = randomToken(32);
   const tokenHash = await sha256Hex(rawSession);
@@ -274,7 +467,12 @@ app.post("/api/auth/login", async (c) => {
 
   c.header("Set-Cookie", buildSessionCookie(rawSession, c.req.url.startsWith("https://")));
   return c.json({
-    user: { id: user.id, email: user.email, displayName: user.display_name },
+    user: {
+      id: user.id,
+      email: user.email,
+      displayName: user.display_name,
+      emailVerified: Boolean(user.email_verified_at),
+    },
   });
 });
 
@@ -294,7 +492,158 @@ app.get("/api/auth/me", async (c) => {
   if (!user) return c.json({ user: null, workspaces: [] });
 
   const workspaces = await listUserWorkspaces(c.env.DB, user.id);
-  return c.json({ user, workspaces });
+  return c.json({ user, workspaces, emailDelivery: isMailerConfigured(c.env) });
+});
+
+// ---------------------------------------------------------------------------
+// 3b. Password reset, email verification, password change & account deletion
+// ---------------------------------------------------------------------------
+const NewPasswordSchema = z.string().min(8).max(128);
+const INVALID_RESET = "This reset link is invalid, already used, or expired. Request a new one.";
+
+// Always 200 with the same body so the response never reveals whether an account exists.
+app.post("/api/auth/password/forgot", async (c) => {
+  const body = z.object({ email: z.string().email().max(200) }).parse(await c.req.json());
+  const email = body.email.trim().toLowerCase();
+  const resetBase = getBaseUrl(c);
+  await runInBackground(
+    c,
+    (async () => {
+      const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL`)
+        .bind(email)
+        .first<{ id: string }>();
+      if (!user) return;
+      const raw = await issueAccountToken(c.env.DB, user.id, "password_reset", PASSWORD_RESET_TTL_MS);
+      await sendMail(c.env, passwordResetEmail(email, `${resetBase}/api/auth/link/reset?token=${encodeURIComponent(raw)}`));
+    })(),
+  );
+  return c.json({
+    ok: true,
+    message: "If an account exists for that email, a reset link is on its way. It expires in 30 minutes.",
+  });
+});
+
+// Email links land here first. The token moves into a short-lived HttpOnly cookie and the browser
+// is sent to a clean SPA URL, so the token never reaches page-view pixels, history, or Referer.
+// Nothing is consumed on GET, so mail scanners that prefetch links cannot burn the token.
+const LINK_COOKIE = "adstalk_link";
+
+function buildLinkCookie(value: string, secure: boolean, maxAgeSec: number): string {
+  const attrs = [`${LINK_COOKIE}=${encodeURIComponent(value)}`, "Path=/api/auth", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSec}`];
+  if (secure) attrs.push("Secure");
+  return attrs.join("; ");
+}
+
+function readLinkToken(c: Context<{ Bindings: EnvBindings }>, purpose: "reset" | "verify"): string | null {
+  const value = parseCookie(c.req.header("cookie"), LINK_COOKIE);
+  if (!value || !value.startsWith(`${purpose}:`)) return null;
+  return value.slice(purpose.length + 1);
+}
+
+app.get("/api/auth/link/:purpose", (c) => {
+  const purpose = c.req.param("purpose");
+  const token = c.req.query("token") || "";
+  const secure = c.req.url.startsWith("https://");
+  const target = purpose === "reset" ? "/reset-password" : purpose === "verify" ? "/verify-email" : null;
+  if (!target || token.length < 10 || token.length > 200) return c.redirect("/login", 302);
+  c.header("Set-Cookie", buildLinkCookie(`${purpose}:${token}`, secure, 60 * 60));
+  c.header("Referrer-Policy", "no-referrer");
+  return c.redirect(`${target}?link=1`, 302);
+});
+
+app.post("/api/auth/password/reset", async (c) => {
+  const body = z
+    .object({ token: z.string().min(10).max(200).optional(), password: NewPasswordSchema })
+    .parse(await c.req.json());
+  const token = body.token || readLinkToken(c, "reset");
+  if (!token) return c.json({ error: INVALID_RESET }, 400);
+  const userId = await consumeAccountToken(c.env.DB, token, "password_reset");
+  if (!userId) return c.json({ error: INVALID_RESET }, 400);
+
+  const user = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ? AND deleted_at IS NULL`)
+    .bind(userId)
+    .first<{ email: string }>();
+  if (!user) return c.json({ error: INVALID_RESET }, 400);
+
+  const passwordHash = await hashPassword(body.password);
+  const now = new Date().toISOString();
+  // Receiving the reset email proves control of the inbox, so it also confirms the address.
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?`,
+    ).bind(passwordHash, now, userId),
+    c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
+    c.env.DB.prepare(`DELETE FROM account_tokens WHERE user_id = ? AND purpose = 'password_reset'`).bind(userId),
+  ]);
+  await clearLoginFailures(c.env.DB, user.email);
+  const secure = c.req.url.startsWith("https://");
+  c.header("Set-Cookie", clearSessionCookie(secure));
+  c.header("Set-Cookie", buildLinkCookie("", secure, 0), { append: true });
+  return c.json({ ok: true });
+});
+
+app.post("/api/auth/password/change", async (c) => {
+  const user = await requireUser(c);
+  const body = z
+    .object({ currentPassword: z.string().min(1).max(256), newPassword: NewPasswordSchema })
+    .parse(await c.req.json());
+  const row = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(body.currentPassword, row.password_hash))) {
+    return c.json({ error: "Current password is incorrect" }, 400);
+  }
+  const currentSession = await getSessionTokenHash(c);
+  const newHash = await hashPassword(body.newPassword);
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).bind(newHash, user.id),
+    // Sign out every other device and keep the session making this request.
+    c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`).bind(user.id, currentSession ?? ""),
+  ]);
+  return c.json({ ok: true });
+});
+
+app.post("/api/auth/verify-email", async (c) => {
+  const body = z
+    .object({ token: z.string().min(10).max(200).optional() })
+    .parse(await c.req.json().catch(() => ({})));
+  const token = body.token || readLinkToken(c, "verify");
+  const invalid = "This confirmation link is invalid, already used, or expired.";
+  if (!token) return c.json({ error: invalid }, 400);
+  const userId = await consumeAccountToken(c.env.DB, token, "email_verify");
+  if (!userId) return c.json({ error: invalid }, 400);
+  await c.env.DB.prepare(
+    `UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ? AND deleted_at IS NULL`,
+  )
+    .bind(new Date().toISOString(), userId)
+    .run();
+  c.header("Set-Cookie", buildLinkCookie("", c.req.url.startsWith("https://"), 0));
+  return c.json({ ok: true });
+});
+
+app.post("/api/auth/verify-email/resend", async (c) => {
+  const user = await requireUser(c);
+  if (user.emailVerified) return c.json({ ok: true, alreadyVerified: true });
+  const result = await sendVerificationEmail(c, user.id, user.email);
+  if (!result.sent) {
+    return c.json({ error: "Email delivery is not available right now. Try again later." }, 503);
+  }
+  return c.json({ ok: true, sent: true });
+});
+
+// Deletes the signed-in account after re-checking the password.
+app.post("/api/account/delete", async (c) => {
+  const user = await requireUser(c);
+  const body = z.object({ password: z.string().min(1).max(256) }).parse(await c.req.json());
+  const row = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(body.password, row.password_hash))) {
+    return c.json({ error: "Password is incorrect" }, 400);
+  }
+  const summary = await deleteUserAccount(c.env, user.id, waitUntilFor(c));
+  c.header("Set-Cookie", clearSessionCookie(c.req.url.startsWith("https://")));
+  return c.json({ ok: true, deletedWorkspaces: summary.deletedWorkspaceIds.length });
 });
 
 // ---------------------------------------------------------------------------
@@ -426,6 +775,27 @@ app.patch("/api/w/:wsId", async (c) => {
   return c.json({ ok: true });
 });
 
+// Owner-only workspace deletion. The caller re-types the workspace name and their password.
+app.delete("/api/w/:wsId", async (c) => {
+  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("owner");
+  const body = z
+    .object({ confirmName: z.string().min(1).max(120), password: z.string().min(1).max(256) })
+    .parse(await c.req.json());
+  const ws = await wdb.getWorkspace();
+  if (body.confirmName.trim() !== ws.name.trim()) {
+    return c.json({ error: "The workspace name you typed does not match" }, 400);
+  }
+  const row = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(body.password, row.password_hash))) {
+    return c.json({ error: "Password is incorrect" }, 400);
+  }
+  await deleteWorkspaceCompletely(c.env, wdb.workspaceId, waitUntilFor(c));
+  return c.json({ ok: true });
+});
+
 app.post("/api/w/:wsId/rotate-ingest-token", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("admin");
@@ -537,7 +907,20 @@ app.post("/api/w/:wsId/invites", async (c) => {
   });
 
   const inviteUrl = `${getBaseUrl(c)}/invite/${rawInviteToken}`;
-  return c.json({ inviteId, inviteUrl, expiresAt }, 201);
+  const org = await c.env.DB.prepare(`SELECT name FROM organizations WHERE id = ?`)
+    .bind(ws.org_id)
+    .first<{ name: string }>();
+  // The link stays in the response so the inviter can copy it when mail is unavailable.
+  const mail = await sendMail(
+    c.env,
+    inviteEmail(body.email.trim().toLowerCase(), {
+      inviterName: user.displayName,
+      orgName: org?.name || ws.name,
+      role: body.role,
+      inviteUrl,
+    }),
+  );
+  return c.json({ inviteId, inviteUrl, expiresAt, emailSent: mail.sent }, 201);
 });
 
 app.get("/api/invites/:token", async (c) => {
