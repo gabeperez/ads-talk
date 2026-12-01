@@ -30,6 +30,13 @@ export class PlatformApiError extends Error {
 const META_AUTH_CODES = new Set([102, 190]);
 const META_RATE_CODES = new Set([4, 17, 32, 613, 80000, 80001, 80002, 80003, 80004, 80005, 80006, 80008, 80009, 80014]);
 
+// TikTok return codes (business-api.tiktok.com/portal/docs?id=1737172488964097):
+// 40102 token expired, 40104 token empty, 40105 token invalid, 40106 token does not match
+// the advertiser, 40119 developer and advertiser not in the same company.
+const TIKTOK_AUTH_CODES = new Set([40102, 40104, 40105, 40106, 40119]);
+// 40100 app-level throttle, 40016 requests too frequent, 40133 advertiser QPS, 40132 field-value throttle.
+const TIKTOK_RATE_CODES = new Set([40016, 40100, 40132, 40133]);
+
 function extractMessage(body: unknown): { message: string; code?: number } {
   if (!body || typeof body !== "object") return { message: "Unexpected response" };
   const b = body as Record<string, unknown>;
@@ -70,8 +77,8 @@ export async function fetchJson<T>(
       const code = Number((body as { code: unknown }).code);
       if (code !== 0) {
         const msg = String((body as { message?: unknown }).message ?? "TikTok API error");
-        if ([40001, 40100, 40102, 40104, 40105].includes(code)) throw new PlatformAuthError(platform, msg);
-        if ([40016, 50002, 51021, 51022].includes(code) || /rate|limit|qps/i.test(msg)) {
+        if (TIKTOK_AUTH_CODES.has(code)) throw new PlatformAuthError(platform, msg);
+        if (TIKTOK_RATE_CODES.has(code) || /rate|limit|qps/i.test(msg)) {
           throw new PlatformRateLimitError(platform, msg);
         }
         throw new PlatformApiError(platform, 200, `${msg} [code ${code}]`);
