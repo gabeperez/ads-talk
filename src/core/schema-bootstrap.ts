@@ -1,6 +1,7 @@
 import migration0001 from "../../migrations/0001_initial.sql?raw";
 import migration0002 from "../../migrations/0002_platform_oauth.sql?raw";
 import migration0003 from "../../migrations/0003_sync_foundation.sql?raw";
+import migration0006 from "../../migrations/0006_account_lifecycle.sql?raw";
 
 // Ordered list of every migration. New migrations must be appended here as well as
 // placed in /migrations for `cf d1 migrations apply`.
@@ -8,6 +9,7 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   { name: "0001_initial.sql", sql: migration0001 },
   { name: "0002_platform_oauth.sql", sql: migration0002 },
   { name: "0003_sync_foundation.sql", sql: migration0003 },
+  { name: "0006_account_lifecycle.sql", sql: migration0006 },
 ];
 
 let bootstrapped = false;

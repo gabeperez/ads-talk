@@ -7,6 +7,7 @@ export interface AuthUser {
   id: string;
   email: string;
   displayName: string;
+  emailVerified?: boolean;
 }
 
 export const SESSION_COOKIE = "adstalk_session";
@@ -84,16 +85,21 @@ export async function getSessionUser(c: Context<{ Bindings: EnvBindings }>): Pro
   const now = new Date().toISOString();
 
   const row = await c.env.DB.prepare(
-    `SELECT u.id, u.email, u.display_name
+    `SELECT u.id, u.email, u.display_name, u.email_verified_at
      FROM sessions s
      JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ? AND s.expires_at > ?`,
+     WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL`,
   )
     .bind(tokenHash, now)
-    .first<{ id: string; email: string; display_name: string }>();
+    .first<{ id: string; email: string; display_name: string; email_verified_at: string | null }>();
 
   if (!row) return null;
-  return { id: row.id, email: row.email, displayName: row.display_name };
+  return {
+    id: row.id,
+    email: row.email,
+    displayName: row.display_name,
+    emailVerified: Boolean(row.email_verified_at),
+  };
 }
 
 export async function requireUser(c: Context<{ Bindings: EnvBindings }>): Promise<AuthUser> {
@@ -131,6 +137,13 @@ export async function verifyTurnstile(env: EnvBindings, token: string | undefine
   });
   const json = (await res.json()) as { success?: boolean };
   return Boolean(json.success);
+}
+
+// Session token hash for the current request, used to keep the current session alive
+// when other sessions are revoked.
+export async function getSessionTokenHash(c: Context<{ Bindings: EnvBindings }>): Promise<string | null> {
+  const rawToken = parseCookie(c.req.header("cookie"), SESSION_COOKIE);
+  return rawToken ? sha256Hex(rawToken) : null;
 }
 
 export async function securityHeadersMiddleware(c: Context<{ Bindings: EnvBindings }>, next: Next) {
