@@ -304,18 +304,12 @@ export async function syncConnection(params: {
         // Non-fatal
       }
 
-      // 1d. Pull paginated daily insights at ad level (fallback to campaign level if empty)
-      const timeRange = encodeURIComponent(
-        JSON.stringify({ since: params.startDate, until: params.endDate }),
-      );
-      const adFields = [
+      // 1d. Pull paginated daily insights in <=90-day windows so large accounts (e.g. agency/brand portfolios)
+      // never hit Meta Graph API synchronous timeout ("An unknown error occurred", code 1).
+      const cmpFields = [
         "date_start",
         "campaign_id",
         "campaign_name",
-        "adset_id",
-        "adset_name",
-        "ad_id",
-        "ad_name",
         "spend",
         "impressions",
         "reach",
@@ -326,18 +320,18 @@ export async function syncConnection(params: {
         "video_thruplay_watched_actions",
       ].join(",");
 
-      const collectInsights = async (initialUrl: string) => {
+      const collectInsights = async (initialUrl: string, maxPages = 4) => {
         const rows: Array<Record<string, unknown>> = [];
         let nextUrl: string | undefined = initialUrl;
         let pages = 0;
-        while (nextUrl && pages < 6) {
+        while (nextUrl && pages < maxPages) {
           const res = await fetch(nextUrl, {
             headers: { Authorization: `Bearer ${accessToken}` },
           });
           const json = (await res.json()) as {
             data?: Array<Record<string, unknown>>;
             paging?: { next?: string };
-            error?: { message?: string };
+            error?: { message?: string; code?: number };
           };
           if (!res.ok || json.error) {
             throw new Error(json.error?.message || `Meta Graph API returned HTTP ${res.status}`);
@@ -349,26 +343,66 @@ export async function syncConnection(params: {
         return rows;
       };
 
-      let insightRows = await collectInsights(
-        `https://graph.facebook.com/v22.0/${actId}/insights?level=ad&time_increment=1&fields=${adFields}&time_range=${timeRange}&limit=500`,
-      );
+      // Split startDate..endDate into <=90-day chunks (newest first)
+      const chunks: Array<{ since: string; until: string }> = [];
+      let cursorEnd = new Date(`${params.endDate}T00:00:00Z`).getTime();
+      const hardStart = new Date(`${params.startDate}T00:00:00Z`).getTime();
+      while (cursorEnd >= hardStart && chunks.length < 5) {
+        const chunkStart = Math.max(hardStart, cursorEnd - 89 * 86_400_000);
+        chunks.push({
+          since: new Date(chunkStart).toISOString().slice(0, 10),
+          until: new Date(cursorEnd).toISOString().slice(0, 10),
+        });
+        cursorEnd = chunkStart - 86_400_000;
+      }
 
-      if (insightRows.length === 0) {
-        const cmpFields = [
-          "date_start",
-          "campaign_id",
-          "campaign_name",
-          "spend",
-          "impressions",
-          "reach",
-          "clicks",
-          "frequency",
-          "actions",
-          "action_values",
-        ].join(",");
-        insightRows = await collectInsights(
-          `https://graph.facebook.com/v22.0/${actId}/insights?level=campaign&time_increment=1&fields=${cmpFields}&time_range=${timeRange}&limit=500`,
-        );
+      const insightRows: Array<Record<string, unknown>> = [];
+      for (const chunk of chunks) {
+        const tr = encodeURIComponent(JSON.stringify(chunk));
+        try {
+          const chunkRows = await collectInsights(
+            `https://graph.facebook.com/v22.0/${actId}/insights?level=campaign&time_increment=1&fields=${cmpFields}&time_range=${tr}&limit=250`,
+            4,
+          );
+          insightRows.push(...chunkRows);
+        } catch {
+          // Fallback to monthly/summary campaign totals if daily chunk times out on very high-volume accounts
+          const summaryRows = await collectInsights(
+            `https://graph.facebook.com/v22.0/${actId}/insights?level=campaign&time_increment=monthly&fields=${cmpFields}&time_range=${tr}&limit=250`,
+            2,
+          );
+          insightRows.push(...summaryRows);
+        }
+      }
+
+      // Also upsert recent ad creatives (metadata + thumbnails) for Creative Studio even when insights run at campaign level
+      let mirroredAdThumbs = 0;
+      for (const [extAd, adInfo] of adCreativeMap.entries()) {
+        let r2ThumbKey: string | null = null;
+        let phash: string | null = null;
+        if (adInfo.thumbUrl && mirroredAdThumbs < 8) {
+          const mirrored = await mirrorCreativeThumbnail(
+            params.wdb,
+            params.storage,
+            adInfo.thumbUrl,
+            `meta_${extAd}`,
+          );
+          r2ThumbKey = mirrored.r2Key;
+          phash = mirrored.phash;
+          if (r2ThumbKey) {
+            mirroredAdThumbs++;
+            creativesMirrored++;
+          }
+        }
+        await upsertCreative(params.wdb, {
+          channel: "meta_ads",
+          sourceType: "paid",
+          externalId: extAd,
+          title: adInfo.title || `Meta Ad ${extAd}`,
+          caption: adInfo.body,
+          r2ThumbKey,
+          phash: phash || (await sha256Hex(`meta:${extAd}`)).slice(0, 16),
+        });
       }
 
       rawPayload = {

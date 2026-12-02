@@ -146,7 +146,11 @@ export function OverviewPage() {
 
   const runSyncAll = useCallback(
     async (accountsOverride?: PortfolioAccountSummary[]) => {
-      const targetAccounts = accountsOverride ?? data?.accounts ?? [];
+      const baseAccounts = accountsOverride ?? data?.accounts ?? [];
+      const targetAccounts =
+        !accountsOverride && selectedAccounts.length > 0
+          ? baseAccounts.filter((a) => selectedAccounts.includes(a.accountId))
+          : baseAccounts;
       if (targetAccounts.length === 0) return;
       setSyncing(true);
       // Prioritize paid ad accounts first so campaign & spend metrics land in ~2 seconds
