@@ -44,6 +44,8 @@ export default defineConfig({
       SESSION_SECRET: bindings.secret(),
       GOOGLE_CLIENT_ID: bindings.secret(),
       GOOGLE_CLIENT_SECRET: bindings.secret(),
+      META_APP_ID: bindings.secret(),
+      META_APP_SECRET: bindings.secret(),
     },
     exports: {
       WorkspaceAgent: exports.durableObject({
