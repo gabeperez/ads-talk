@@ -12,6 +12,8 @@ export interface MetricDef {
   format: (v: number, currency: string) => string;
   // Ratios are meaningless when their denominator is 0; show "n/a" instead of 0.
   available?: (m: MetricSet) => boolean;
+  // Percentages: changes are shown in percentage points, not percent of percent.
+  rate?: boolean;
 }
 
 const m = (v: number, c: string) => money(v, c);
@@ -114,6 +116,7 @@ export const METRICS: Record<string, MetricDef> = {
     short: "CTR",
     tip: "Clicks divided by impressions. Shows how often people who saw an ad clicked it.",
     higherIsBetter: true,
+    rate: true,
     format: (v) => pct(v),
     available: (x) => x.impressions > 0,
   },

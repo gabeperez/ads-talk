@@ -6,9 +6,12 @@ import type { CampaignRow, CreativeRow, ReportResponse } from "../../core/report
 import { CampaignDetailModal, CampaignTable } from "../components/report/Campaigns.tsx";
 import { compareCaption, ControlBar } from "../components/report/ControlBar.tsx";
 import { CreativeBoard, CreativeModal } from "../components/report/Creatives.tsx";
-import { Breakdowns, DailyTable, OrganicSection, WebSection, WhenItSells } from "../components/report/Details.tsx";
+import { Breakdowns, DailyTable, WebSection, WhenItSells } from "../components/report/Details.tsx";
+import { KpiBoard } from "../components/report/Kpi.tsx";
+import { DataFooter, DatePill, type NavItem, SECTION_ICONS, SectionNav } from "../components/report/ReportChrome.tsx";
+import { SocialSection } from "../components/report/Social.tsx";
 import { ChannelCards, FunnelCard, TrendChart } from "../components/report/Performance.tsx";
-import { BottomLine, BudgetBand, KpiStrip, PaceCard } from "../components/report/Summary.tsx";
+import { BottomLine, BudgetBand, PaceCard } from "../components/report/Summary.tsx";
 import { reportQueryString, useReportState } from "../components/report/useReportState.ts";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
 import { ApiError, apiFetch, formatMoney } from "../lib/api.ts";
@@ -205,6 +208,20 @@ export function OverviewPage() {
 
   const currency = report.currency;
   const accounts = report.options.accounts;
+  const hasBreakdowns = report.breakdowns.geo.length + report.breakdowns.ageGender.length + report.breakdowns.placement.length > 0;
+  const navItems: NavItem[] = [
+    { id: "sec-summary", label: "Summary", icon: SECTION_ICONS.summary },
+    { id: "sec-trend", label: "Trend", icon: SECTION_ICONS.trend },
+    { id: "sec-funnel", label: "Funnel and channels", icon: SECTION_ICONS.funnel },
+    { id: "sec-campaigns", label: "Campaigns", icon: SECTION_ICONS.campaigns },
+    { id: "sec-creatives", label: "Creatives", icon: SECTION_ICONS.creatives },
+    ...(hasBreakdowns ? [{ id: "sec-audience", label: "Audience", icon: SECTION_ICONS.audience }] : []),
+    { id: "sec-timing", label: "When it converts", icon: SECTION_ICONS.timing },
+    ...(report.web.hasData ? [{ id: "sec-web", label: "Website", icon: SECTION_ICONS.web }] : []),
+    ...(report.organic.hasData || report.organicPosts.length > 0 ? [{ id: "sec-social", label: "Organic social", icon: SECTION_ICONS.social }] : []),
+    { id: "sec-insights", label: "Watch list", icon: SECTION_ICONS.insights },
+    { id: "sec-daily", label: "Daily breakdown", icon: SECTION_ICONS.daily },
+  ];
   const active = hasActivity(report);
   const bottomLine = active ? buildBottomLine(report) : [];
   const caption = compareCaption(report, state.preset);
@@ -218,7 +235,7 @@ export function OverviewPage() {
       : `${workspace.name} performance`;
 
   return (
-    <div className="report-page space-y-5">
+    <div className="report-page space-y-5 xl:pr-14">
       <header className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
         <div>
           <h1 className="font-display text-2xl font-medium md:text-3xl">{title}</h1>
@@ -234,7 +251,9 @@ export function OverviewPage() {
         )}
       </header>
 
-      <ControlBar state={state} report={report} workspaceId={workspace.id} syncing={syncing} onSync={() => void runSync()} />
+      <div id="report-controls" className="scroll-mt-4">
+        <ControlBar state={state} report={report} workspaceId={workspace.id} syncing={syncing} onSync={() => void runSync()} />
+      </div>
 
       {loading && (
         <p role="status" className="no-print text-xs" style={{ color: "var(--ink-secondary)" }}>
@@ -316,23 +335,50 @@ export function OverviewPage() {
         <>
           <BottomLine lines={bottomLine} />
           <BudgetBand report={report} workspaceId={workspace.id} />
-          <KpiStrip report={report} caption={caption} />
-          <PaceCard cur={report.totals} prev={report.previous} />
-          <TrendChart report={report} />
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+          <div id="sec-summary" className="scroll-mt-4 space-y-5">
+            <KpiBoard report={report} caption={caption} />
+            <PaceCard cur={report.totals} prev={report.previous} />
+          </div>
+          <div id="sec-trend" className="scroll-mt-4">
+            <TrendChart report={report} />
+          </div>
+          <div id="sec-funnel" className="grid scroll-mt-4 grid-cols-1 gap-5 xl:grid-cols-2">
             <FunnelCard report={report} />
             <ChannelCards report={report} activeChannels={query.channels ?? []} onToggle={toggleChannel} />
           </div>
-          <CampaignTable campaigns={report.campaigns} currency={currency} onOpen={setOpenCampaign} />
-          <CreativeBoard creatives={report.creatives} currency={currency} onOpen={setOpenCreative} />
-          <Breakdowns report={report} campaignsFiltered={Boolean(query.campaignIds?.length)} />
-          <WhenItSells report={report} />
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
-            <WebSection report={report} />
-            <OrganicSection report={report} />
+          <div id="sec-campaigns" className="scroll-mt-4">
+            <CampaignTable campaigns={report.campaigns} currency={currency} onOpen={setOpenCampaign} />
           </div>
-          <InsightCards workspaceId={workspace.id} report={report} />
-          <DailyTable report={report} />
+          <div id="sec-creatives" className="scroll-mt-4">
+            <CreativeBoard creatives={report.creatives} currency={currency} onOpen={setOpenCreative} />
+          </div>
+          {hasBreakdowns && (
+            <div id="sec-audience" className="scroll-mt-4">
+              <Breakdowns report={report} campaignsFiltered={Boolean(query.campaignIds?.length)} />
+            </div>
+          )}
+          <div id="sec-timing" className="scroll-mt-4">
+            <WhenItSells report={report} />
+          </div>
+          {report.web.hasData && (
+            <div id="sec-web" className="scroll-mt-4">
+              <WebSection report={report} />
+            </div>
+          )}
+          {(report.organic.hasData || report.organicPosts.length > 0) && (
+            <div id="sec-social" className="scroll-mt-4">
+              <SocialSection report={report} onOpen={setOpenCreative} />
+            </div>
+          )}
+          <div id="sec-insights" className="scroll-mt-4">
+            <InsightCards workspaceId={workspace.id} report={report} />
+          </div>
+          <div id="sec-daily" className="scroll-mt-4">
+            <DailyTable report={report} />
+          </div>
+          <DataFooter report={report} />
+          <SectionNav items={navItems} />
+          <DatePill startDate={report.dateRange.startDate} endDate={report.dateRange.endDate} anchorId="report-controls" />
         </>
       )}
 

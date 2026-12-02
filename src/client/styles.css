@@ -29,6 +29,14 @@
   --chart-4: #6d4c6e;
   --chart-5: #57534e;
   --overlay-shadow: 0 18px 42px -12px rgba(28, 25, 23, 0.18), 0 4px 12px -2px rgba(28, 25, 23, 0.08);
+  --accent-orange-text: #c2410c;
+  /* Metric families: one stripe color per kind of number, from the chart palette. */
+  --fam-spend: #c2410c;
+  --fam-outcome: #0f625e;
+  --fam-efficiency: #b45309;
+  --fam-reach: #6d4c6e;
+  --fam-web: #1d4ed8;
+  --fam-social: #9d174d;
   color-scheme: light;
 }
 
@@ -60,6 +68,12 @@
   --chart-4: #c49bc6;
   --chart-5: #a8a29e;
   --overlay-shadow: 0 20px 48px -12px rgba(0, 0, 0, 0.65), 0 4px 16px -2px rgba(0, 0, 0, 0.45);
+  --fam-spend: #fb923c;
+  --fam-outcome: #38bdb2;
+  --fam-efficiency: #fbbf24;
+  --fam-reach: #c49bc6;
+  --fam-web: #93b4f5;
+  --fam-social: #f0a1c2;
   color-scheme: dark;
 }
 
@@ -251,6 +265,92 @@
   }
 }
 
+/* KPI cards: quiet uppercase label, heavy tabular number, one context line, and a 3px
+   stripe in the metric family's color so related numbers read as a group. */
+@layer components {
+  .kpi-card {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 1rem 1.1rem 0.95rem;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+  }
+  .kpi-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3px;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--kpi-accent, var(--brand-teal)) 55%, transparent), var(--kpi-accent, var(--brand-teal)));
+  }
+  .kpi-label {
+    color: var(--ink-secondary);
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    overflow-wrap: anywhere;
+  }
+  .kpi-value {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: clamp(1.25rem, 4.5vw, 1.75rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .kpi-card.kpi-hero .kpi-value {
+    font-size: clamp(1.6rem, 6vw, 2.5rem);
+  }
+  .kpi-sub {
+    color: var(--ink-secondary);
+    font-size: 0.75rem;
+    overflow-wrap: anywhere;
+  }
+  .delta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.1rem 0.45rem;
+    border-radius: 4px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .delta-chip[data-tone="good"] {
+    color: var(--status-positive);
+    background-color: var(--brand-teal-tint);
+  }
+  .delta-chip[data-tone="bad"] {
+    color: var(--status-danger);
+    background-color: var(--status-danger-tint);
+  }
+  .delta-chip[data-tone="flat"] {
+    color: var(--ink-secondary);
+    background-color: var(--bg-sunken);
+  }
+  .report-th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background-color: var(--bg-sunken);
+    color: var(--brand-teal);
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .weekend-day {
+    color: var(--accent-orange-text);
+    font-weight: 600;
+  }
+}
+
 /* Reserve bottom safe area on narrow viewports so fixed mobile nav never covers content */
 @media (max-width: 639px) {
   .mobile-nav-pad {
@@ -262,6 +362,7 @@
 @media print {
   aside[aria-label="Workspace navigation"],
   nav,
+  .float-ui,
   header:has(+ main),
   .no-print {
     display: none !important;

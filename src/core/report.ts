@@ -12,6 +12,7 @@ import type {
   FatigueRow,
   MetricSet,
   MetricTotals,
+  OrganicPost,
   ReportQuery,
   ReportResponse,
 } from "./report-types.ts";
@@ -770,6 +771,7 @@ export async function buildReport(wdb: WorkspaceDB, requested: ReportQuery, deps
     highlights: dailyHighlights(daily),
     web,
     organic,
+    organicPosts: q.campaignIds?.length && !q.channels?.length ? [] : await loadOrganicPosts(wdb, q, w, wsId),
     costDrivers: buildCostDrivers(totals, previous, campaigns),
     fatigue: await detectFatigue(wdb, f, q.endDate),
     boostCandidates: pickBoostCandidates(creatives),
@@ -1020,4 +1022,69 @@ export async function buildCampaignDetail(
     daily: zeroFillDaily(series.cur, w.cur.startDate, w.cur.endDate),
     breakdownsNote: "Audience breakdowns are reported per account, not per campaign.",
   };
+}
+
+async function loadOrganicPosts(wdb: WorkspaceDB, q: ReportQuery, w: Windows, wsId: string): Promise<OrganicPost[]> {
+  const sel = selectionFilter({ accountIds: q.accountIds, channels: q.channels });
+  const rows = await wdb.all<{
+    creative_id: string;
+    channel: string;
+    published: string;
+    impressions: number;
+    reach: number;
+    likes: number;
+    comments: number;
+    shares: number;
+    saves: number;
+    title: string;
+    caption: string | null;
+    media_type: string;
+    r2_thumb_key: string | null;
+    landing_url: string | null;
+  }>(
+    `SELECT dm.creative_id AS creative_id, dm.channel AS channel, MIN(dm.date) AS published,
+            SUM(dm.impressions) AS impressions, SUM(dm.reach) AS reach,
+            SUM(dm.organic_likes) AS likes, SUM(dm.organic_comments) AS comments,
+            SUM(dm.organic_shares) AS shares, SUM(dm.organic_saves) AS saves,
+            ca.title AS title, ca.caption AS caption, ca.media_type AS media_type,
+            ca.r2_thumb_key AS r2_thumb_key, ca.landing_url AS landing_url
+     FROM daily_metrics dm
+     JOIN creative_assets ca ON ca.id = dm.creative_id AND ca.workspace_id = dm.workspace_id
+     WHERE dm.workspace_id = ? AND dm.source_type = 'organic' AND dm.creative_id IS NOT NULL
+       AND dm.date >= ? AND dm.date <= ?${sel.sql}
+     GROUP BY dm.creative_id
+     ORDER BY (SUM(dm.organic_likes) + SUM(dm.organic_comments) + SUM(dm.organic_shares) + SUM(dm.organic_saves)) DESC,
+              published DESC
+     LIMIT 60`,
+    w.cur.startDate,
+    w.cur.endDate,
+    ...sel.params,
+  );
+  return rows.map((r) => {
+    const impressions = Number(r.impressions) || 0;
+    const reach = Number(r.reach) || 0;
+    const likes = Number(r.likes) || 0;
+    const comments = Number(r.comments) || 0;
+    const shares = Number(r.shares) || 0;
+    const saves = Number(r.saves) || 0;
+    const engagements = likes + comments + shares + saves;
+    return {
+      creativeId: r.creative_id,
+      channel: r.channel,
+      title: r.title,
+      caption: r.caption,
+      mediaType: r.media_type,
+      publishedDate: r.published,
+      impressions,
+      reach,
+      likes,
+      comments,
+      shares,
+      saves,
+      engagements,
+      engagementRate: ratio(engagements, Math.max(impressions, reach), 100),
+      thumbUrl: mediaUrl(wsId, r.r2_thumb_key),
+      permalink: r.landing_url,
+    };
+  });
 }

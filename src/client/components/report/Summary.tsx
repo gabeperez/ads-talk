@@ -1,10 +1,9 @@
 import { Lightbulb } from "@phosphor-icons/react";
 import { Link } from "react-router-dom";
-import type { DailyPoint, MetricSet, ReportResponse } from "../../../core/report-types.ts";
+import type { MetricSet, ReportResponse } from "../../../core/report-types.ts";
 import { efficiencyPace } from "../../../core/report-insights.ts";
 import { deltaPct, deltaTone, formatDelta, money, toneColor } from "./format.ts";
-import { fmtMetric, type MetricDef, METRICS } from "./metrics.ts";
-import { InfoTip, Sparkline } from "./ui.tsx";
+import { InfoTip } from "./ui.tsx";
 
 export function BottomLine({ lines }: { lines: string[] }) {
   if (lines.length === 0) return null;
@@ -105,67 +104,6 @@ function Cell({ label, value, sub, tone }: { label: string; value: string; sub?:
         </p>
       )}
     </div>
-  );
-}
-
-function sparkFor(def: MetricDef, daily: DailyPoint[]): number[] {
-  const k = def.key;
-  if (k in (daily[0] ?? {})) return daily.map((d) => Number((d as unknown as Record<string, number>)[k] ?? 0));
-  // Ratios: compute per day.
-  return daily.map((d) => {
-    if (k === "cpa") return d.conversions > 0 ? d.spend / d.conversions : 0;
-    if (k === "roas") return d.spend > 0 ? d.revenue / d.spend : 0;
-    if (k === "ctr") return d.impressions > 0 ? (d.clicks * 100) / d.impressions : 0;
-    return 0;
-  });
-}
-
-export function KpiStrip({ report, caption }: { report: ReportResponse; caption: string }) {
-  const t = report.totals;
-  const p = report.previous;
-  const defs: MetricDef[] = [
-    METRICS.spend!,
-    METRICS.impressions!,
-    METRICS.reach!,
-    METRICS.clicks!,
-    ...(t.landingPageViews > 0 || (p?.landingPageViews ?? 0) > 0 ? [METRICS.landingPageViews!] : []),
-    METRICS.conversions!,
-    METRICS.cpa!,
-    ...(t.revenue > 0 ? [METRICS.roas!] : []),
-    ...(report.web.hasData ? [METRICS.sessions!] : []),
-  ];
-  return (
-    <section aria-label="Key metrics" className="report-section space-y-2">
-      <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-        {caption}
-      </p>
-      <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {defs.map((def) => {
-          const cur = t[def.key] as number;
-          const available = !def.available || def.available(t);
-          const prevAvailable = p && (!def.available || def.available(p));
-          const d = available && prevAvailable ? deltaPct(cur, p![def.key] as number) : null;
-          const tone = deltaTone(d, def.higherIsBetter);
-          const prevText = p ? fmtMetric(def, p, report.currency) : null;
-          return (
-            <li key={def.key} className="studio-surface flex flex-col p-3.5" title={prevText ? `Previous period: ${prevText}` : undefined}>
-              <p className="flex items-center gap-1 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-                {def.label}
-                <InfoTip text={def.tip} />
-              </p>
-              <p className="mt-1 font-mono-num text-xl font-medium sm:text-2xl">{fmtMetric(def, t, report.currency)}</p>
-              <div className="mt-auto flex items-end justify-between gap-2 pt-1">
-                <span className="font-mono-num text-xs font-semibold" style={{ color: toneColor(tone) }}>
-                  {d === null ? (p ? "no prior data" : "") : formatDelta(d)}
-                  {prevText && <span className="sr-only">. Previous period: {prevText}</span>}
-                </span>
-                <Sparkline values={sparkFor(def, report.daily)} width={72} height={24} />
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
   );
 }
 

@@ -185,37 +185,7 @@ export function WebSection({ report }: { report: ReportResponse }) {
   );
 }
 
-export function OrganicSection({ report }: { report: ReportResponse }) {
-  if (!report.organic.hasData) return null;
-  return (
-    <Section title="Organic social" caption="Posts published in the range and their lifetime totals so far. Engagement rate is likes, comments, shares, and saves divided by impressions.">
-      <ul className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        {report.organic.byChannel.map((o) => (
-          <li key={o.channel} className="studio-sunken p-3">
-            <p className="text-sm font-semibold">{channelLabel(o.channel)}</p>
-            <dl className="mt-2 grid grid-cols-3 gap-1 font-mono-num text-xs">
-              <div>
-                <dt style={{ color: "var(--ink-secondary)" }}>Posts</dt>
-                <dd className="text-base font-semibold">{num(o.posts)}</dd>
-              </div>
-              <div>
-                <dt style={{ color: "var(--ink-secondary)" }}>Views</dt>
-                <dd className="text-base font-semibold">{o.impressions > 0 ? num(o.impressions) : "n/a"}</dd>
-              </div>
-              <div>
-                <dt style={{ color: "var(--ink-secondary)" }}>Eng. rate</dt>
-                <dd className="text-base font-semibold">{o.impressions > 0 ? `${((o.engagements / o.impressions) * 100).toFixed(2)}%` : "n/a"}</dd>
-              </div>
-            </dl>
-            <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
-              {num(o.engagements)} engagements
-            </p>
-          </li>
-        ))}
-      </ul>
-    </Section>
-  );
-}
+const RUN_COLOR = { spend: "var(--fam-spend)", conversions: "var(--fam-outcome)", sessions: "var(--fam-web)", impressions: "var(--fam-reach)" } as const;
 
 type DailyCol = { key: keyof MetricTotals | "cpa" | "ctr"; label: string; money?: boolean };
 
@@ -257,6 +227,24 @@ export function DailyTable({ report }: { report: ReportResponse }) {
     });
   }, [report.daily, sortKey, asc]);
   const visible = expanded ? rows : rows.slice(0, 14);
+
+  // Running total and volume bar follow the main measure for this selection, always in date
+  // order, whatever column the table is sorted by.
+  const runKey: "spend" | "conversions" | "sessions" | "impressions" =
+    t.spend > 0 ? "spend" : t.conversions > 0 ? "conversions" : t.sessions > 0 ? "sessions" : "impressions";
+  const runLabel = runKey === "spend" ? "Spend" : runKey === "conversions" ? "Conversions" : runKey === "sessions" ? "Sessions" : "Impressions";
+  const running = useMemo(() => {
+    const out = new Map<string, { total: number; growth: number | null }>();
+    let total = 0;
+    for (const d of [...report.daily].sort((a, b) => a.date.localeCompare(b.date))) {
+      const before = total;
+      total += d[runKey];
+      out.set(d.date, { total, growth: before > 0 ? ((total - before) / before) * 100 : null });
+    }
+    return out;
+  }, [report.daily, runKey]);
+  const maxDay = Math.max(1, ...report.daily.map((d) => d[runKey]));
+  const fmtRun = (v: number) => (runKey === "spend" ? money(v, report.currency) : num(v));
   const fmt = (c: DailyCol, v: number) =>
     c.key === "ctr" ? `${v.toFixed(2)}%` : c.key === "cpa" && v === 0 ? "n/a" : c.money ? money(v, report.currency) : num(v);
 
@@ -270,7 +258,7 @@ export function DailyTable({ report }: { report: ReportResponse }) {
   const header = (k: DailyCol["key"] | "date", label: string, left = false) => {
     const active = sortKey === k;
     return (
-      <th key={k} scope="col" aria-sort={active ? (asc ? "ascending" : "descending") : "none"} className={`px-2 py-1 text-xs font-semibold ${left ? "text-left sm:pl-5" : "text-right"}`}>
+      <th key={k} scope="col" aria-sort={active ? (asc ? "ascending" : "descending") : "none"} className={`report-th px-2 py-1 ${left ? "text-left sm:pl-5" : "text-right"}`}>
         <button
           type="button"
           className="inline-flex min-h-[36px] items-center gap-0.5"
@@ -292,7 +280,7 @@ export function DailyTable({ report }: { report: ReportResponse }) {
   return (
     <Section
       title="Daily breakdown"
-      caption="Every day with activity in the selection. Columns with no data in the range are hidden."
+      caption="Every day with activity in the selection. Weekends are highlighted. The running total and growth percent are in date order, whatever the sort. Columns with no data in the range are hidden."
       actions={
         <button type="button" onClick={exportCsv} className="btn-secondary text-xs" disabled={rows.length === 0}>
           <DownloadSimple size={14} aria-hidden="true" />
@@ -304,25 +292,52 @@ export function DailyTable({ report }: { report: ReportResponse }) {
         <EmptyNote>No daily activity in this range.</EmptyNote>
       ) : (
         <>
-          <div className="-mx-4 overflow-x-auto sm:-mx-5">
-            <table className="w-full min-w-[720px] text-left text-xs">
+          <div className={`-mx-4 overflow-auto sm:-mx-5 ${expanded ? "max-h-[640px]" : ""}`}>
+            <table className="w-full min-w-[860px] text-left text-xs">
               <thead>
-                <tr style={{ backgroundColor: "var(--bg-sunken)", color: "var(--ink-secondary)" }}>
+                <tr>
                   {header("date", "Date", true)}
+                  <th scope="col" className="report-th px-2 py-1 text-left">
+                    Day
+                  </th>
                   {cols.map((c) => header(c.key, c.label))}
+                  <th scope="col" className="report-th px-2 py-1 text-right">
+                    {runLabel} to date
+                  </th>
+                  <th scope="col" className="report-th px-2 py-1 text-left sm:pr-5">
+                    <span className="sr-only">{runLabel} that day, as a bar</span>
+                    <span aria-hidden="true">Volume</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {visible.map((d) => (
-                  <tr key={d.date} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                    <td className="px-2 py-1.5 font-mono-num whitespace-nowrap sm:pl-5">{d.date}</td>
-                    {cols.map((c) => (
-                      <td key={c.key} className="px-2 py-1.5 text-right font-mono-num whitespace-nowrap">
-                        {fmt(c, value(d, c.key))}
+                {visible.map((d) => {
+                  const dow = new Date(`${d.date}T00:00:00Z`).getUTCDay();
+                  const run = running.get(d.date);
+                  const width = Math.max(2, (d[runKey] / maxDay) * 100);
+                  return (
+                    <tr key={d.date} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                      <td className="px-2 py-1.5 font-mono-num whitespace-nowrap sm:pl-5">{d.date}</td>
+                      <td className={`px-2 py-1.5 whitespace-nowrap ${dow === 0 || dow === 6 ? "weekend-day" : ""}`}>{DOW[dow]}</td>
+                      {cols.map((c) => (
+                        <td key={c.key} className="px-2 py-1.5 text-right font-mono-num whitespace-nowrap">
+                          {fmt(c, value(d, c.key))}
+                        </td>
+                      ))}
+                      <td className="px-2 py-1.5 text-right font-mono-num whitespace-nowrap">
+                        {run ? fmtRun(run.total) : ""}
+                        {run?.growth !== null && run?.growth !== undefined && (
+                          <span className="ml-1" style={{ color: "var(--ink-secondary)" }}>
+                            (+{run.growth.toFixed(run.growth < 10 ? 2 : 1)}%)
+                          </span>
+                        )}
                       </td>
-                    ))}
-                  </tr>
-                ))}
+                      <td className="px-2 py-1.5 sm:pr-5" style={{ minWidth: 96 }}>
+                        <div className="h-1.5 rounded-full" style={{ width: `${width}%`, backgroundColor: RUN_COLOR[runKey], opacity: 0.85 }} />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
