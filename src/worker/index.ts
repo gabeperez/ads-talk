@@ -53,8 +53,9 @@ import {
   recordLoginFailure,
 } from "./accounts.ts";
 import {
-  buildSessionCookie,
-  clearSessionCookie,
+  clearSessionCookies,
+  SESSION_TTL_SEC,
+  setSessionCookie,
   csrfOriginCheck,
   getSessionTokenHash,
   getSessionUser,
@@ -411,7 +412,7 @@ app.post("/api/auth/signup", async (c) => {
 
   const rawSession = randomToken(32);
   const tokenHash = await sha256Hex(rawSession);
-  const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_SEC * 1000).toISOString();
   await c.env.DB.prepare(`INSERT INTO sessions (id, token_hash, user_id, expires_at) VALUES (?, ?, ?, ?)`)
     .bind(createId("ses"), tokenHash, userId, expiresAt)
     .run();
@@ -421,7 +422,7 @@ app.post("/api/auth/signup", async (c) => {
     await runInBackground(c, sendVerificationEmail(c, userId, email));
   }
 
-  c.header("Set-Cookie", buildSessionCookie(rawSession, c.req.url.startsWith("https://")));
+  setSessionCookie(c, rawSession);
   return c.json(
     {
       user: { id: userId, email, displayName: body.displayName.trim(), emailVerified: false },
@@ -480,12 +481,12 @@ app.post("/api/auth/login", async (c) => {
 
   const rawSession = randomToken(32);
   const tokenHash = await sha256Hex(rawSession);
-  const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_SEC * 1000).toISOString();
   await c.env.DB.prepare(`INSERT INTO sessions (id, token_hash, user_id, expires_at) VALUES (?, ?, ?, ?)`)
     .bind(createId("ses"), tokenHash, user.id, expiresAt)
     .run();
 
-  c.header("Set-Cookie", buildSessionCookie(rawSession, c.req.url.startsWith("https://")));
+  setSessionCookie(c, rawSession);
   return c.json({
     user: {
       id: user.id,
@@ -503,7 +504,7 @@ app.post("/api/auth/logout", async (c) => {
     const tokenHash = await sha256Hex(decodeURIComponent(match[1]));
     await c.env.DB.prepare(`DELETE FROM sessions WHERE token_hash = ?`).bind(tokenHash).run();
   }
-  c.header("Set-Cookie", clearSessionCookie(c.req.url.startsWith("https://")));
+  clearSessionCookies(c);
   return c.json({ ok: true });
 });
 
@@ -597,7 +598,7 @@ app.post("/api/auth/password/reset", async (c) => {
   ]);
   await clearLoginFailures(c.env.DB, user.email);
   const secure = c.req.url.startsWith("https://");
-  c.header("Set-Cookie", clearSessionCookie(secure));
+  clearSessionCookies(c);
   c.header("Set-Cookie", buildLinkCookie("", secure, 0), { append: true });
   return c.json({ ok: true });
 });
@@ -662,7 +663,7 @@ app.post("/api/account/delete", async (c) => {
     return c.json({ error: "Password is incorrect" }, 400);
   }
   const summary = await deleteUserAccount(c.env, user.id, waitUntilFor(c));
-  c.header("Set-Cookie", clearSessionCookie(c.req.url.startsWith("https://")));
+  clearSessionCookies(c);
   return c.json({ ok: true, deletedWorkspaces: summary.deletedWorkspaceIds.length });
 });
 

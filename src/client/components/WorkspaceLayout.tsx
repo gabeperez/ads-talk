@@ -21,6 +21,7 @@ import { Link, NavLink, Outlet, useNavigate, useParams } from "react-router-dom"
 import { apiFetch, type AuthUser, type WorkspaceLabel, type WorkspaceSummary } from "../lib/api.ts";
 import { LabelPill } from "./LabelPill.tsx";
 import { ThemeToggle } from "./ThemeToggle.tsx";
+import { rememberWorkspace } from "../lib/session.ts";
 
 export interface WorkspaceOutletContext {
   workspace: WorkspaceSummary;
@@ -75,6 +76,9 @@ export function WorkspaceLayout({
   const [sendingChat, setSendingChat] = useState(false);
 
   const activeWorkspace = workspaces.find((w) => w.id === wsId) || workspaces[0];
+  useEffect(() => {
+    if (activeWorkspace) rememberWorkspace(activeWorkspace.id);
+  }, [activeWorkspace?.id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
