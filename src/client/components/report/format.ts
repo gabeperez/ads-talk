@@ -56,6 +56,30 @@ export function formatDelta(d: number): string {
   return `${sign}${d.toFixed(Math.abs(d) < 10 ? 1 : 0)}%`;
 }
 
+// Change in a rate, in percentage points (2.1% -> 2.9% is +0.8pp).
+export function formatPp(d: number): string {
+  const sign = d > 0 ? "+" : "";
+  return `${sign}${d.toFixed(Math.abs(d) < 10 ? 1 : 0)}pp`;
+}
+
+// One delta for any metric: percentage points for rates, percent change otherwise.
+// `size` is the change scaled to percent so tone thresholds work the same for both.
+export function metricDelta(
+  cur: number,
+  prev: number | null | undefined,
+  opts: { rate?: boolean; higherIsBetter: boolean | null },
+): { text: string; tone: "good" | "bad" | "flat" } | null {
+  if (prev === null || prev === undefined) return null;
+  if (opts.rate) {
+    const pp = cur - prev;
+    const tone = Math.abs(pp) < 0.05 ? "flat" : deltaTone(pp * 10, opts.higherIsBetter);
+    return { text: formatPp(pp), tone };
+  }
+  const d = deltaPct(cur, prev);
+  if (d === null) return null;
+  return { text: formatDelta(d), tone: deltaTone(d, opts.higherIsBetter) };
+}
+
 // Tone for a delta given whether a higher value is good for that metric.
 export function deltaTone(d: number | null, higherIsBetter: boolean | null): "good" | "bad" | "flat" {
   if (d === null || higherIsBetter === null || Math.abs(d) < 0.5) return "flat";

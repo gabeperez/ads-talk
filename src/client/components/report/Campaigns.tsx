@@ -5,7 +5,7 @@ import type { CampaignDetailResponse, CampaignRow, CreativeRow, ReportQuery } fr
 import { ApiError, apiFetch } from "../../lib/api.ts";
 import { StudioChartTooltip } from "../StudioTooltip.tsx";
 import { Thumb } from "./Creatives.tsx";
-import { channelLabel, deltaPct, deltaTone, downloadCsv, formatDelta, median, money, num, shortDate, toneColor } from "./format.ts";
+import { channelLabel, deltaPct, deltaTone, downloadCsv, formatDelta, metricDelta, median, money, num, shortDate, toneColor } from "./format.ts";
 import { fmtMetric, type MetricDef, METRICS } from "./metrics.ts";
 import { ChannelChip, EmptyNote, Modal, Section, Sparkline, StatTile } from "./ui.tsx";
 
@@ -282,14 +282,14 @@ export function CampaignDetailModal({
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {(["spend", "impressions", "clicks", "ctr", "landingPageViews", "conversions", "cpa", "frequency"] as const).map((k) => {
               const def = METRICS[k]!;
-              const d = row.previous ? deltaPct(row.metrics[k], row.previous[k]) : null;
+              const d = row.previous ? metricDelta(row.metrics[k], row.previous[k], def) : null;
               return (
                 <StatTile
                   key={k}
                   label={def.label}
                   tip={def.tip}
                   value={fmtMetric(def, row.metrics, currency)}
-                  sub={d !== null ? <span style={{ color: toneColor(deltaTone(d, def.higherIsBetter)) }}>{formatDelta(d)} vs before</span> : undefined}
+                  sub={d ? <span style={{ color: toneColor(d.tone) }}>{d.text} vs before</span> : undefined}
                 />
               );
             })}

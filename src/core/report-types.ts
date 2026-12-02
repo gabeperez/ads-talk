@@ -173,6 +173,28 @@ export interface ReportResponse {
   fatigue: FatigueRow[]; // paid ads in the selection, 3 days of rising frequency and falling CTR up to endDate
   boostCandidates: BoostCandidate[]; // unpaid organic posts in the selection with standout engagement
   pendingApprovalCount: number; // campaign plans waiting for a person to approve
+  organicPosts: OrganicPost[]; // posts published in the range for the selection, most engaging first, max 60
+}
+
+// One organic post (Instagram, Facebook Page, YouTube video). Organic rows are lifetime
+// totals dated on the publish day, so publishedDate is the earliest row date in range.
+export interface OrganicPost {
+  creativeId: string;
+  channel: string;
+  title: string;
+  caption: string | null;
+  mediaType: string; // image | video | carousel | text (Instagram reels are stored as video)
+  publishedDate: string;
+  impressions: number; // views where the platform reports them
+  reach: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  saves: number;
+  engagements: number;
+  engagementRate: number; // engagements / max(impressions, reach) * 100; 0 when neither is reported
+  thumbUrl: string | null;
+  permalink: string | null;
 }
 
 // Why cost per conversion moved: CPA = CPM / (CTR x CVR), so its change splits into

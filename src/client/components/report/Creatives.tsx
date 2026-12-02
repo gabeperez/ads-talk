@@ -1,7 +1,7 @@
 import { ArrowSquareOut, ImageSquare, VideoCamera } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import type { CreativeRow } from "../../../core/report-types.ts";
-import { channelLabel, deltaPct, deltaTone, formatDelta, money, num, toneColor } from "./format.ts";
+import { channelLabel, deltaPct, deltaTone, formatDelta, metricDelta, money, num, toneColor } from "./format.ts";
 import { fmtMetric, METRICS } from "./metrics.ts";
 import { MediaStage } from "./MediaStage.tsx";
 import { ChannelChip, EmptyNote, Modal, Section, SegTabs, Sparkline, StatTile } from "./ui.tsx";
@@ -203,14 +203,14 @@ export function CreativeModal({
             <div className="grid grid-cols-2 gap-2">
               {(["spend", "impressions", "clicks", "ctr", "landingPageViews", "conversions", "cpa", "frequency"] as const).map((k) => {
                 const def = METRICS[k]!;
-                const d = c.previous ? deltaPct(c.metrics[k], c.previous[k]) : null;
+                const d = c.previous ? metricDelta(c.metrics[k], c.previous[k], def) : null;
                 return (
                   <StatTile
                     key={k}
                     label={def.label}
                     tip={def.tip}
                     value={fmtMetric(def, c.metrics, currency)}
-                    sub={d !== null ? <span style={{ color: toneColor(deltaTone(d, def.higherIsBetter)) }}>{formatDelta(d)} vs before</span> : undefined}
+                    sub={d ? <span style={{ color: toneColor(d.tone) }}>{d.text} vs before</span> : undefined}
                   />
                 );
               })}

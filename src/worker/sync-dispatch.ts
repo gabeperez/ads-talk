@@ -6,6 +6,7 @@ import {
 } from "../connectors/platform-sync.ts";
 import { chunkDateRange } from "../connectors/store.ts";
 import { createId } from "../core/crypto.ts";
+import { DEEP_LOOKBACK_DAYS, DEEP_SYNC_UTC_HOUR, HOURLY_LOOKBACK_DAYS } from "../core/sync-schedule.ts";
 import type { EnvBindings } from "../core/types.ts";
 import { WorkspaceDB } from "../core/workspace-db.ts";
 import { getVault } from "./auth.ts";
@@ -162,9 +163,7 @@ export async function startConnectionSync(params: {
 
 // Hourly cron: re-pull the trailing window so late-arriving conversions settle.
 // Once a day (at DEEP_SYNC_UTC_HOUR) pull 28 days to catch attribution restatements.
-export const HOURLY_LOOKBACK_DAYS = 3;
-export const DEEP_LOOKBACK_DAYS = 28;
-export const DEEP_SYNC_UTC_HOUR = 18; // 03:00 JST
+export { DEEP_LOOKBACK_DAYS, DEEP_SYNC_UTC_HOUR, HOURLY_LOOKBACK_DAYS } from "../core/sync-schedule.ts";
 
 export async function dispatchScheduledSyncs(env: EnvBindings, scheduledTime: number): Promise<number> {
   const now = new Date(scheduledTime);
