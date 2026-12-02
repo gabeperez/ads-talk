@@ -15,6 +15,8 @@ import type {
   ReportQuery,
   ReportResponse,
 } from "./report-types.ts";
+import { BRAND_COLORS, type BrandColor, type BrandOption } from "./brand-types.ts";
+import { parentNameOf } from "./brands.ts";
 import type { WorkspaceDB } from "./workspace-db.ts";
 
 // ---------------------------------------------------------------------------
@@ -467,7 +469,23 @@ function sumMap(m: Map<string, MetricTotals>): MetricTotals {
   return t;
 }
 
-export async function buildReport(wdb: WorkspaceDB, q: ReportQuery, deps: ReportDeps): Promise<ReportResponse> {
+// Brand selection expands to the brands' account ids, intersected with any explicit
+// account selection. A brand with no accounts selects nothing.
+export async function resolveBrandSelection(wdb: WorkspaceDB, q: ReportQuery): Promise<ReportQuery> {
+  if (!q.brandIds?.length) return q;
+  const rows = await wdb.all<{ account_id: string }>(
+    `SELECT DISTINCT account_id FROM connections
+     WHERE workspace_id = ? AND brand_id IN (SELECT value FROM json_each(?))`,
+    JSON.stringify(q.brandIds),
+  );
+  let ids = rows.map((r) => r.account_id);
+  if (q.accountIds?.length) ids = ids.filter((id) => q.accountIds!.includes(id));
+  return { ...q, accountIds: ids.length > 0 ? ids : [NO_MATCH_ACCOUNT] };
+}
+const NO_MATCH_ACCOUNT = "__no_matching_account__";
+
+export async function buildReport(wdb: WorkspaceDB, requested: ReportQuery, deps: ReportDeps): Promise<ReportResponse> {
+  const q = await resolveBrandSelection(wdb, requested);
   const ws = await wdb.getWorkspace();
   const w = windowsFor(q);
   const f = selectionFilter(q);
@@ -485,9 +503,15 @@ export async function buildReport(wdb: WorkspaceDB, q: ReportQuery, deps: Report
       status: string;
       last_synced_at: string | null;
       last_error: string | null;
+      brand_id: string | null;
+      brand_name: string | null;
+      brand_color: string | null;
+      metadata_json: string | null;
     }>(
-      `SELECT id, channel, account_id, account_name, status, last_synced_at, last_error
-       FROM connections WHERE workspace_id = ? ORDER BY created_at ASC`,
+      `SELECT cn.id, cn.channel, cn.account_id, cn.account_name, cn.status, cn.last_synced_at, cn.last_error,
+              cn.brand_id, b.name AS brand_name, b.color AS brand_color, cn.metadata_json
+       FROM connections cn LEFT JOIN brands b ON b.id = cn.brand_id AND b.workspace_id = cn.workspace_id
+       WHERE cn.workspace_id = ? ORDER BY cn.created_at ASC`,
     ),
     deps.loadLatestSyncRuns(wdb),
   ]);
@@ -606,6 +630,9 @@ export async function buildReport(wdb: WorkspaceDB, q: ReportQuery, deps: Report
     const run = latestRuns.get(c.id);
     return {
       connectionId: c.id,
+      brandId: c.brand_name ? c.brand_id : null,
+      brandName: c.brand_name,
+      parentName: parentNameOf(c.metadata_json),
       accountId: c.account_id,
       accountName: c.account_name,
       channel: c.channel,
@@ -618,6 +645,24 @@ export async function buildReport(wdb: WorkspaceDB, q: ReportQuery, deps: Report
       spend: spendByAccount.get(`${c.channel}|${c.account_id}`) ?? 0,
     };
   });
+  const brandMap = new Map<string, BrandOption>();
+  for (const c of connections) {
+    if (!c.brand_id || !c.brand_name) continue;
+    const b = brandMap.get(c.brand_id) ?? {
+      id: c.brand_id,
+      name: c.brand_name,
+      color: (BRAND_COLORS as readonly string[]).includes(c.brand_color ?? "") ? (c.brand_color as BrandColor) : "teal",
+      accountIds: [],
+      spend: 0,
+    };
+    if (!b.accountIds.includes(c.account_id)) b.accountIds.push(c.account_id);
+    b.spend += spendByAccount.get(`${c.channel}|${c.account_id}`) ?? 0;
+    brandMap.set(c.brand_id, b);
+  }
+  const brandOptions = [...brandMap.values()]
+    .map((b) => ({ ...b, spend: Math.round(b.spend * 100) / 100 }))
+    .sort((a, b) => b.spend - a.spend || a.name.localeCompare(b.name));
+
   const campaignOptions: CampaignOption[] = campaignOpts.map((c) => ({
     id: c.id,
     name: c.name,
@@ -695,14 +740,14 @@ export async function buildReport(wdb: WorkspaceDB, q: ReportQuery, deps: Report
   };
 
   return {
-    query: q,
+    query: requested,
     currency: ws.currency,
     dateRange: { startDate: q.startDate, endDate: q.endDate, days: w.dates.length },
     compareRange: w.prev,
     generatedAt: new Date().toISOString(),
     freshness,
     notes,
-    options: { accounts, campaigns: campaignOptions },
+    options: { accounts, campaigns: campaignOptions, brands: brandOptions },
     totals,
     previous,
     budget: {

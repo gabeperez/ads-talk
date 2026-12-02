@@ -1,4 +1,5 @@
 import { fetchJson } from "../http.ts";
+import { needsParentName, saveParentName } from "../parent-names.ts";
 import {
   type BreakdownInput,
   chunkDateRange,
@@ -116,9 +117,23 @@ export const metaAdsAdapter: ChannelAdapter = {
         headers: { Authorization: `Bearer ${token}` },
       });
       currency = acct.currency || ctx.currency;
+      ctx.connection.metadata = { ...ctx.connection.metadata, currency };
       await ctx.wdb.updateById("connections", ctx.connection.id, {
-        metadata_json: JSON.stringify({ ...ctx.connection.metadata, currency }),
+        metadata_json: JSON.stringify(ctx.connection.metadata),
       });
+    }
+    // The owning business name feeds brand suggestions. Optional: needs business_management.
+    if (needsParentName(ctx)) {
+      try {
+        const acct = await fetchJson<{ business?: { name?: string } }>(
+          "Meta",
+          `${META_GRAPH_BASE}/${actId}?fields=business{name}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        await saveParentName(ctx, acct.business?.name);
+      } catch {
+        await saveParentName(ctx, null);
+      }
     }
 
     // 1. Campaign catalog (names, status, budgets) so paused/archived state is current.

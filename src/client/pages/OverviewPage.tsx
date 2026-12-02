@@ -208,14 +208,22 @@ export function OverviewPage() {
   const active = hasActivity(report);
   const bottomLine = active ? buildBottomLine(report) : [];
   const caption = compareCaption(report, state.preset);
+  const brandIds = query.brandIds ?? [];
+  const brandOptions = report.options.brands ?? [];
+  const oneBrand = brandIds.length === 1 ? brandOptions.find((b) => b.id === brandIds[0]) : undefined;
+  const title = oneBrand
+    ? `${oneBrand.name} performance`
+    : brandIds.length > 1
+      ? `${brandIds.length} brands`
+      : `${workspace.name} performance`;
 
   return (
     <div className="report-page space-y-5">
       <header className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
         <div>
-          <h1 className="font-display text-2xl font-medium md:text-3xl">{workspace.name} performance</h1>
+          <h1 className="font-display text-2xl font-medium md:text-3xl">{title}</h1>
           <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
-            All amounts in {currency}, converted at each day's exchange rate.
+            {brandIds.length > 0 && `${workspace.name} · `}All amounts in {currency}, converted at each day's exchange rate.
           </p>
         </div>
         {report && report.pendingApprovalCount > 0 && (

@@ -55,6 +55,7 @@ export function WorkspaceLayout({
   const [days, setDays] = useState(30);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switcherQuery, setSwitcherQuery] = useState("");
+  const [switcherLabel, setSwitcherLabel] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -116,14 +117,20 @@ export function WorkspaceLayout({
     );
   }
 
-  const filteredWorkspaces = workspaces.filter((w) => {
-    const q = switcherQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      w.name.toLowerCase().includes(q) ||
-      w.labels.some((l) => l.name.toLowerCase().includes(q))
-    );
-  });
+  // Current workspace first, then alphabetical, so a long list stays scannable.
+  const allLabels = [...new Set(workspaces.flatMap((w) => w.labels.map((l) => l.name)))].sort((a, b) => a.localeCompare(b));
+  const filteredWorkspaces = workspaces
+    .filter((w) => {
+      if (switcherLabel && !w.labels.some((l) => l.name === switcherLabel)) return false;
+      const q = switcherQuery.trim().toLowerCase();
+      if (!q) return true;
+      return w.name.toLowerCase().includes(q) || w.labels.some((l) => l.name.toLowerCase().includes(q));
+    })
+    .sort((a, b) => {
+      if (a.id === activeWorkspace.id) return -1;
+      if (b.id === activeWorkspace.id) return 1;
+      return a.name.localeCompare(b.name);
+    });
 
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -451,6 +458,11 @@ export function WorkspaceLayout({
                 <X size={18} aria-hidden="true" />
               </button>
             </div>
+            <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+              {workspaces.length} workspace{workspaces.length === 1 ? "" : "s"}
+              {filteredWorkspaces.length !== workspaces.length ? ` · ${filteredWorkspaces.length} shown` : ""}
+            </p>
+            {workspaces.length > 6 && (
             <div className="relative mt-3">
               <MagnifyingGlass
                 size={16}
@@ -471,8 +483,37 @@ export function WorkspaceLayout({
                 onChange={(e) => setSwitcherQuery(e.target.value)}
               />
             </div>
+            )}
+            {allLabels.length > 1 && (
+              <div role="group" aria-label="Filter by label" className="mt-3 flex flex-wrap gap-1.5">
+                {[null, ...allLabels].map((name) => {
+                  const active = switcherLabel === name;
+                  return (
+                    <button
+                      key={name ?? "all"}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setSwitcherLabel(name)}
+                      className="min-h-[36px] rounded-md border px-2.5 text-xs font-semibold"
+                      style={{
+                        borderColor: active ? "var(--brand-teal)" : "var(--border-subtle)",
+                        backgroundColor: active ? "var(--brand-teal-tint)" : "transparent",
+                        color: active ? "var(--brand-teal)" : "var(--ink-secondary)",
+                      }}
+                    >
+                      {name ?? "All"}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <ul className="mt-4 max-h-72 space-y-2 overflow-y-auto">
+              {filteredWorkspaces.length === 0 && (
+                <li className="text-sm" style={{ color: "var(--ink-secondary)" }}>
+                  No workspaces match.
+                </li>
+              )}
               {filteredWorkspaces.map((w) => (
                 <li key={w.id}>
                   <button
@@ -490,7 +531,14 @@ export function WorkspaceLayout({
                     }}
                   >
                     <div>
-                      <p className="text-sm font-semibold">{w.name}</p>
+                      <p className="text-sm font-semibold">
+                        {w.name}
+                        {w.id === activeWorkspace.id && (
+                          <span className="ml-2 text-xs font-normal" style={{ color: "var(--brand-teal)" }}>
+                            Current
+                          </span>
+                        )}
+                      </p>
                       <div className="mt-1 flex flex-wrap gap-1">
                         {w.labels.map((lbl) => (
                           <LabelPill key={lbl.name} label={lbl} />

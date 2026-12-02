@@ -17,6 +17,19 @@ export async function saveConnection(
     metadata: Record<string, unknown>;
   },
 ): Promise<string> {
+  // On reconnect, keep what syncs learned about the account (currency, parent name,
+  // accepted TikTok metrics); values from the new login win where both exist.
+  const existing = await wdb.first<{ metadata_json: string | null }>(
+    `SELECT metadata_json FROM connections WHERE workspace_id = ? AND channel = ? AND account_id = ?`,
+    input.channel,
+    input.accountId.trim(),
+  );
+  let previous: Record<string, unknown> = {};
+  try {
+    previous = JSON.parse(existing?.metadata_json || "{}") as Record<string, unknown>;
+  } catch {
+    previous = {};
+  }
   await wdb.upsertRows(
     "connections",
     [
@@ -29,7 +42,7 @@ export async function saveConnection(
         account_name: input.accountName.trim(),
         encrypted_read_credentials: input.encryptedRead,
         encrypted_write_credentials: input.encryptedWrite,
-        metadata_json: JSON.stringify({ ...input.metadata, syncEngine: SYNC_ENGINE_VERSION }),
+        metadata_json: JSON.stringify({ ...previous, ...input.metadata, syncEngine: SYNC_ENGINE_VERSION }),
         last_error: null,
       },
     ],

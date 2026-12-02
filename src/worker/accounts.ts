@@ -202,6 +202,7 @@ export const WORKSPACE_SCOPED_TABLES = [
   "sync_runs",
   "dashboards",
   "connections",
+  "brands",
   "byok_keys",
   "guardrail_policies",
   "alert_configs",

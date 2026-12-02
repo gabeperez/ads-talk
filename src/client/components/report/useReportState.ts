@@ -45,10 +45,11 @@ export interface ReportState {
   setAccounts: (ids: string[]) => void;
   setCampaigns: (ids: string[]) => void;
   setChannels: (ids: string[]) => void;
+  setBrands: (ids: string[]) => void;
 }
 
 // All report selections live in the URL so any view can be bookmarked or shared:
-// ?p=30d | ?from=&to= , &acc=, &cmp=, &ch=, &cmpare=0
+// ?p=30d | ?from=&to= , &brand=, &acc=, &cmp=, &ch=, &cmpare=0
 export function useReportState(layoutDays: number, setLayoutDays: (d: number) => void): ReportState {
   const [params, setParams] = useSearchParams();
 
@@ -62,6 +63,7 @@ export function useReportState(layoutDays: number, setLayoutDays: (d: number) =>
       ? (rawPreset as ReportPreset)
       : (PRESETS.find((p) => p.days === layoutDays)?.id ?? "30d");
 
+  const brandKey = params.get("brand") || "";
   const accountKey = params.get("acc") || "";
   const campaignKey = params.get("cmp") || "";
   const channelKey = params.get("ch") || "";
@@ -75,8 +77,9 @@ export function useReportState(layoutDays: number, setLayoutDays: (d: number) =>
       accountIds: list(accountKey),
       campaignIds: list(campaignKey),
       channels: list(channelKey),
+      brandIds: list(brandKey),
     };
-  }, [preset, from, to, compareOff, accountKey, campaignKey, channelKey]);
+  }, [preset, from, to, compareOff, brandKey, accountKey, campaignKey, channelKey]);
 
   const update = useCallback(
     (mut: (p: URLSearchParams) => void) => {
@@ -160,6 +163,14 @@ export function useReportState(layoutDays: number, setLayoutDays: (d: number) =>
       }),
     setCampaigns: (ids) => setList("cmp", ids),
     setChannels: (ids) => setList("ch", ids),
+    setBrands: (ids) =>
+      update((p) => {
+        if (ids.length > 0) p.set("brand", ids.join(","));
+        else p.delete("brand");
+        // A new brand scope starts from all of its accounts and campaigns.
+        p.delete("acc");
+        p.delete("cmp");
+      }),
   };
 }
 
@@ -168,5 +179,6 @@ export function reportQueryString(q: ReportQuery): string {
   if (q.accountIds?.length) qs.set("accountIds", q.accountIds.join(","));
   if (q.campaignIds?.length) qs.set("campaignIds", q.campaignIds.join(","));
   if (q.channels?.length) qs.set("channels", q.channels.join(","));
+  if (q.brandIds?.length) qs.set("brandIds", q.brandIds.join(","));
   return qs.toString();
 }

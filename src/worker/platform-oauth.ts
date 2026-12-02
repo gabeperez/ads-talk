@@ -189,17 +189,26 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
 
   // 1. Ad accounts (paginated; agencies often manage more than one page of accounts).
   try {
-    const { rows } = await metaGetAll<{ id: string; name?: string; currency?: string }>(
-      `${META_GRAPH_BASE}/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=100`,
+    type AdAccount = { id: string; name?: string; currency?: string; business?: { name?: string } };
+    const { rows } = await metaGetAll<AdAccount>(
+      `${META_GRAPH_BASE}/me/adaccounts?fields=id,account_id,name,currency,account_status,business{name}&limit=100`,
       accessToken,
       10,
+    ).catch(() =>
+      // business needs business_management; fall back to the plain list without it.
+      metaGetAll<AdAccount>(
+        `${META_GRAPH_BASE}/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=100`,
+        accessToken,
+        10,
+      ),
     );
     for (const acc of rows) {
       discovered.push({
         channel: "meta_ads",
         accountId: acc.id,
         accountName: acc.name || acc.id,
-        subtitle: `Meta Ads · ${acc.currency || "USD"}`,
+        subtitle: `Meta Ads · ${acc.currency || "USD"}${acc.business?.name ? ` · ${acc.business.name}` : ""}`,
+        metadata: acc.business?.name ? { parentName: acc.business.name } : undefined,
       });
     }
   } catch {
@@ -213,8 +222,9 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
       name?: string;
       access_token?: string;
       instagram_business_account?: { id: string; username?: string; name?: string };
+      business?: { name?: string };
     }>(
-      `${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=100`,
+      `${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token,business{name},instagram_business_account{id,username,name}&limit=100`,
       accessToken,
       10,
     ).catch(() =>
@@ -225,6 +235,7 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
         name?: string;
         access_token?: string;
         instagram_business_account?: { id: string; username?: string; name?: string };
+        business?: { name?: string };
       }>(`${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token&limit=100`, accessToken, 10),
     );
     for (const page of rows) {
@@ -234,6 +245,7 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
         accountName: page.name || `Page ${page.id}`,
         subtitle: "Facebook Page",
         pageAccessToken: page.access_token,
+        metadata: page.business?.name ? { parentName: page.business.name } : undefined,
       });
       if (page.instagram_business_account?.id) {
         const ig = page.instagram_business_account;
@@ -243,6 +255,7 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
           accountName: ig.username ? `@${ig.username}` : ig.name || `IG ${ig.id}`,
           subtitle: `Instagram (${page.name || "linked page"})`,
           pageAccessToken: page.access_token,
+          metadata: page.business?.name ? { parentName: page.business.name } : undefined,
         });
       }
     }
@@ -349,7 +362,11 @@ WHERE customer_client.manager = FALSE AND customer_client.status = 'ENABLED'`,
           accountId: id,
           accountName: client?.descriptiveName || `Google Ads ${id}`,
           subtitle: `Google Ads · ${client?.currencyCode || "unknown currency"} · via ${info.descriptiveName || `manager ${cid}`}`,
-          metadata: { currency: client?.currencyCode ?? null, loginCustomerId: cid },
+          metadata: {
+            currency: client?.currencyCode ?? null,
+            loginCustomerId: cid,
+            ...(info.descriptiveName ? { parentName: info.descriptiveName } : {}),
+          },
         });
       }
     } catch {
@@ -386,6 +403,7 @@ async function discoverGoogleAccounts(
             accountId: propId,
             accountName: prop.displayName || `GA4 ${propId}`,
             subtitle: `GA4 Property · ${acct.displayName || "Google Analytics"}`,
+            metadata: acct.displayName ? { parentName: acct.displayName } : undefined,
           });
         }
       }
