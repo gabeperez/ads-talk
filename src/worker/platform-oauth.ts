@@ -214,9 +214,14 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
 
   // 2. Facebook Pages & linked Instagram Business Accounts
   try {
-    const pageRes = await fetch(
+    let pageRes = await fetch(
       `https://graph.facebook.com/v22.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=50&access_token=${auth}`,
     );
+    if (!pageRes.ok) {
+      pageRes = await fetch(
+        `https://graph.facebook.com/v22.0/me/accounts?fields=id,name,access_token&limit=50&access_token=${auth}`,
+      );
+    }
     if (pageRes.ok) {
       const json = (await pageRes.json()) as {
         data?: Array<{
