@@ -156,7 +156,7 @@ describe("Google Ads discovery", () => {
     const accounts = await discoverGoogleAdsAccounts("tok");
     expect(accounts).toEqual([
       expect.objectContaining({ accountId: "100", accountName: "Direct Co", metadata: { currency: "JPY", loginCustomerId: null } }),
-      expect.objectContaining({ accountId: "300", accountName: "Client Shop", metadata: { currency: "EUR", loginCustomerId: "200" } }),
+      expect.objectContaining({ accountId: "300", accountName: "Client Shop", metadata: { currency: "EUR", loginCustomerId: "200", parentName: "Agency MCC" } }),
     ]);
     const clientCall = calls.find((c) => c.body && query(c).includes("FROM customer_client"))!;
     expect(clientCall.headers["login-customer-id"]).toBe("200");

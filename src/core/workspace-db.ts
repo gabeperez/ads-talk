@@ -30,7 +30,8 @@ export type TenantTable =
   | "campaign_plans"
   | "audit_logs"
   | "alert_configs"
-  | "sync_runs";
+  | "sync_runs"
+  | "brands";
 
 // Structural tenant isolation boundary:
 // Handlers, semantic queries, connectors, and MCP tools receive WorkspaceDB (never raw env.DB).
@@ -124,6 +125,14 @@ export class WorkspaceDB {
       .prepare(sql)
       .bind(this.ctx.workspaceId, ...extraParams)
       .first<T>();
+  }
+
+  // Scoped write (UPDATE/DELETE): SQL must place workspace_id = ? as the first bound placeholder.
+  async run(sql: string, ...extraParams: unknown[]): Promise<D1Result> {
+    return this.db
+      .prepare(sql)
+      .bind(this.ctx.workspaceId, ...extraParams)
+      .run();
   }
 
   // Scoped INSERT: unconditionally injects workspace_id = this.ctx.workspaceId.

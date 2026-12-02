@@ -92,6 +92,19 @@ import {
 import { dispatchScheduledSyncs, isoDaysAgo, loadLatestSyncRuns, startConnectionSync } from "./sync-dispatch.ts";
 import { SyncWorkflow } from "./sync-workflow.ts";
 import { buildCampaignDetail, buildReport, daysInclusive } from "../core/report.ts";
+import { BRAND_COLORS } from "../core/brand-types.ts";
+import {
+  applyBrandSuggestions,
+  assignBrand,
+  BrandNameTakenError,
+  brandSuggestionsFor,
+  createBrand,
+  deleteBrand,
+  listBrands,
+  parentNameOf,
+  updateBrand,
+} from "../core/brands.ts";
+import { BrandWorkspaceError, createWorkspaceFromBrand } from "./brand-workspace.ts";
 import { WorkspaceAgent } from "./workspace-agent.ts";
 
 export { SyncWorkflow, WorkspaceAgent };
@@ -180,6 +193,12 @@ app.onError((err, c) => {
   }
   if (err instanceof z.ZodError) {
     return c.json({ error: "Validation failed", details: err.flatten() }, 400);
+  }
+  if (err instanceof BrandNameTakenError) {
+    return c.json({ error: err.message }, 409);
+  }
+  if (err instanceof BrandWorkspaceError) {
+    return c.json({ error: err.message }, 400);
   }
   console.error(JSON.stringify({ level: "error", message: err.message }));
   return c.json({ error: err.message || "Internal server error" }, 500);
@@ -1043,19 +1062,152 @@ app.get("/api/w/:wsId/connections", async (c) => {
     last_synced_at: string | null;
     last_error: string | null;
     created_at: string;
+    brand_id: string | null;
+    brand_name: string | null;
+    metadata_json: string | null;
   }>(
-    `SELECT id, channel, auth_mode, status, account_id, account_name, last_synced_at, last_error, created_at
-     FROM connections WHERE workspace_id = ? ORDER BY created_at DESC`,
+    `SELECT cn.id, cn.channel, cn.auth_mode, cn.status, cn.account_id, cn.account_name, cn.last_synced_at,
+            cn.last_error, cn.created_at, cn.brand_id, b.name AS brand_name, cn.metadata_json
+     FROM connections cn LEFT JOIN brands b ON b.id = cn.brand_id AND b.workspace_id = cn.workspace_id
+     WHERE cn.workspace_id = ? ORDER BY cn.created_at DESC`,
   );
   const runByConn = await loadLatestSyncRuns(wdb);
   return c.json({
-    connections: rows.map((r) => ({
+    connections: rows.map(({ brand_id, brand_name, metadata_json, ...r }) => ({
       ...r,
+      brandId: brand_name ? brand_id : null,
+      brandName: brand_name,
+      parentName: parentNameOf(metadata_json),
       liveSync: hasLiveSync(r.channel as ChannelId),
       latestSync: runByConn.get(r.id) ?? null,
     })),
     catalog: CONNECTOR_CATALOG.map((entry) => ({ ...entry, liveSync: hasLiveSync(entry.id) })),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Brands: group a workspace's connections by business, and spin a brand out into its own workspace.
+// ---------------------------------------------------------------------------
+const BrandColorSchema = z.enum(BRAND_COLORS);
+
+app.get("/api/w/:wsId/brands", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  return c.json(await listBrands(wdb));
+});
+
+app.post("/api/w/:wsId/brands", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  const body = z.object({ name: z.string().trim().min(1).max(80), color: BrandColorSchema.optional() }).parse(await c.req.json());
+  const brand = await createBrand(wdb, body.name, body.color);
+  await wdb.logAudit({ action: "brand.created", resourceType: "brand", resourceId: brand.id, summary: `Created brand ${brand.name}` });
+  return c.json({ brand }, 201);
+});
+
+app.get("/api/w/:wsId/brands/suggestions", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  return c.json({ suggestions: await brandSuggestionsFor(wdb) });
+});
+
+app.post("/api/w/:wsId/brands/suggestions/apply", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  const body = z
+    .object({
+      groups: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(80),
+            connectionIds: z.array(z.string()).min(1).max(500),
+            brandId: z.string().nullish(),
+          }),
+        )
+        .min(1)
+        .max(200),
+    })
+    .parse(await c.req.json());
+  const brands = await applyBrandSuggestions(wdb, body.groups);
+  await wdb.logAudit({
+    action: "brand.suggestions_applied",
+    resourceType: "brand",
+    resourceId: brands.map((b) => b.id).join(",").slice(0, 200) || "none",
+    summary: `Grouped accounts into ${brands.length} brand${brands.length === 1 ? "" : "s"}`,
+    payload: { groups: body.groups.map((g) => ({ name: g.name, count: g.connectionIds.length })) },
+  });
+  return c.json({ brands });
+});
+
+app.post("/api/w/:wsId/brands/assign", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  const body = z
+    .object({ connectionIds: z.array(z.string()).min(1).max(500), brandId: z.string().nullable() })
+    .parse(await c.req.json());
+  await assignBrand(wdb, body.connectionIds, body.brandId);
+  await wdb.logAudit({
+    action: "brand.assigned",
+    resourceType: "brand",
+    resourceId: body.brandId ?? "unassigned",
+    summary: `${body.brandId ? "Assigned" : "Unassigned"} ${body.connectionIds.length} account${body.connectionIds.length === 1 ? "" : "s"}`,
+    payload: { connectionIds: body.connectionIds },
+  });
+  return c.json({ ok: true });
+});
+
+app.patch("/api/w/:wsId/brands/:brandId", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  const body = z
+    .object({ name: z.string().trim().min(1).max(80).optional(), color: BrandColorSchema.optional() })
+    .parse(await c.req.json());
+  const brand = await updateBrand(wdb, c.req.param("brandId"), body);
+  await wdb.logAudit({ action: "brand.updated", resourceType: "brand", resourceId: brand.id, summary: `Updated brand ${brand.name}` });
+  return c.json({ brand });
+});
+
+app.delete("/api/w/:wsId/brands/:brandId", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  await deleteBrand(wdb, c.req.param("brandId"));
+  await wdb.logAudit({
+    action: "brand.deleted",
+    resourceType: "brand",
+    resourceId: c.req.param("brandId"),
+    summary: "Deleted brand; its accounts are now unassigned",
+  });
+  return c.json({ ok: true });
+});
+
+app.post("/api/w/:wsId/brands/:brandId/workspace", async (c) => {
+  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("admin");
+  const body = z
+    .object({ name: z.string().trim().min(2).max(80).optional(), mode: z.enum(["copy", "move"]).default("copy") })
+    .parse(await c.req.json().catch(() => ({})));
+  const vault = getVault(c.env);
+  const result = await createWorkspaceFromBrand({
+    env: c.env,
+    vault,
+    source: wdb,
+    brandId: c.req.param("brandId"),
+    request: body,
+    createWorkspace: (p) =>
+      createWorkspaceRecord({
+        db: c.env.DB,
+        vault,
+        orgId: p.orgId,
+        ownerUserId: user.id,
+        name: p.name,
+        labels: p.labels as WorkspaceLabel[],
+        currency: p.currency,
+        timezone: p.timezone,
+        monthlyBudgetTarget: p.monthlyBudgetTarget,
+        targetCpa: p.targetCpa,
+        targetRoas: p.targetRoas,
+      }),
+    waitUntil: (p) => c.executionCtx.waitUntil(p),
+  });
+  return c.json(result, 201);
 });
 
 app.post("/api/w/:wsId/connections", async (c) => {
@@ -1427,6 +1579,7 @@ const ReportQuerySchema = z
     accountIds: csvList,
     campaignIds: csvList,
     channels: csvList,
+    brandIds: csvList,
   })
   .transform((q) => {
     const endDate = q.endDate ?? new Date().toISOString().slice(0, 10);
@@ -1444,6 +1597,7 @@ function parseReportQuery(c: { req: { query: (k: string) => string | undefined }
     accountIds: c.req.query("accountIds"),
     campaignIds: c.req.query("campaignIds"),
     channels: c.req.query("channels"),
+    brandIds: c.req.query("brandIds"),
   });
 }
 

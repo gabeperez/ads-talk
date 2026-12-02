@@ -8,6 +8,7 @@ import migration0007 from "../../migrations/0007_fx_native_currency.sql?raw";
 import migration0008 from "../../migrations/0008_sync_progress.sql?raw";
 import migration0009 from "../../migrations/0009_retire_legacy_sync_rows.sql?raw";
 import migration0010 from "../../migrations/0010_funnel_metrics.sql?raw";
+import migration0011 from "../../migrations/0011_brands.sql?raw";
 
 // Ordered list of every migration. New migrations must be appended here as well as
 // placed in /migrations for `cf d1 migrations apply`.
@@ -22,6 +23,7 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   { name: "0008_sync_progress.sql", sql: migration0008 },
   { name: "0009_retire_legacy_sync_rows.sql", sql: migration0009 },
   { name: "0010_funnel_metrics.sql", sql: migration0010 },
+  { name: "0011_brands.sql", sql: migration0011 },
 ];
 
 let bootstrapped = false;

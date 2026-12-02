@@ -1,4 +1,5 @@
 import { fetchJson } from "../http.ts";
+import { needsParentName, saveParentName } from "../parent-names.ts";
 import { type MetricInput, upsertCampaign, upsertMetrics } from "../store.ts";
 import type { AdapterContext, AdapterResult, ChannelAdapter } from "./types.ts";
 
@@ -18,6 +19,24 @@ export const ga4Adapter: ChannelAdapter = {
     const metrics: MetricInput[] = [];
     const cache = new Map<string, string>();
     const raw: unknown[] = [];
+
+    // The GA4 account (parent of the property) feeds brand suggestions. One call per sync
+    // at most, and only until it is known.
+    if (needsParentName(ctx)) {
+      try {
+        const summaries = await fetchJson<{
+          accountSummaries?: Array<{ displayName?: string; propertySummaries?: Array<{ property: string }> }>;
+        }>("Google Analytics", "https://analyticsadmin.googleapis.com/v1beta/accountSummaries?pageSize=200", {
+          headers: { Authorization: `Bearer ${ctx.credentials.accessToken}` },
+        });
+        const owner = (summaries.accountSummaries ?? []).find((a) =>
+          (a.propertySummaries ?? []).some((p) => p.property.replace(/^properties\//, "") === propertyId),
+        );
+        await saveParentName(ctx, owner?.displayName);
+      } catch {
+        await saveParentName(ctx, null);
+      }
+    }
 
     let offset = 0;
     for (let page = 0; page < 10; page++) {

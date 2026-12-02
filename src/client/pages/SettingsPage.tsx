@@ -1,5 +1,6 @@
 import {
   ArrowsClockwise,
+  Tag,
   CheckSquare,
   Copy,
   Key,
@@ -16,6 +17,9 @@ import { useOutletContext, useSearchParams } from "react-router-dom";
 import type { ConnectorCatalogEntry } from "../../connectors/base.ts";
 import { LabelPill } from "../components/LabelPill.tsx";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
+import { BrandsPanel } from "../components/settings/BrandsPanel.tsx";
+import { ConnectionsList } from "../components/settings/ConnectionsList.tsx";
+import type { Brand } from "../../core/brand-types.ts";
 import { ApiError, apiFetch, type WorkspaceLabel } from "../lib/api.ts";
 
 interface ConnectionItem {
@@ -34,6 +38,9 @@ interface ConnectionItem {
     created_at: string;
     finished_at: string | null;
   } | null;
+  brandId?: string | null;
+  brandName?: string | null;
+  parentName?: string | null;
 }
 
 // Which platform sign-in reconnects a given channel.
@@ -99,11 +106,13 @@ export function SettingsPage() {
   const [params, setParams] = useSearchParams();
   const activeTab = (params.get("tab") || "connections") as
     | "connections"
+    | "brands"
     | "team"
     | "mcp"
     | "guardrails";
 
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
+  const [brands, setBrands] = useState<Brand[]>([]);
   const [catalog, setCatalog] = useState<ConnectorCatalogEntry[]>([]);
   const [oauthProviders, setOauthProviders] = useState<OAuthProviderStatus[]>([]);
   const [oauthStarting, setOauthStarting] = useState<string | null>(null);
@@ -183,6 +192,10 @@ export function SettingsPage() {
       setIngestDomain(cfg.ingestEmailDomain);
       setConnections(connRes.connections);
       setCatalog(connRes.catalog);
+      // Brands are optional here: an older server without the route leaves the list ungrouped.
+      apiFetch<{ brands: Brand[] }>(`/api/w/${workspace.id}/brands`)
+        .then((b) => setBrands(b.brands))
+        .catch(() => setBrands([]));
       setOauthProviders(provRes.providers);
       setMembers(memRes.members);
       setInvites(memRes.pendingInvites);
@@ -320,6 +333,7 @@ export function SettingsPage() {
       <div role="tablist" aria-label="Settings sections" className="flex flex-wrap gap-2">
         {[
           { id: "connections", label: "Connections & CSV", icon: PlugsConnected },
+          { id: "brands", label: "Brands", icon: Tag },
           { id: "team", label: "Team & Invites", icon: UserPlus },
           { id: "mcp", label: "MCP & AI Keys", icon: Key },
           { id: "guardrails", label: "Guardrails & Labels", icon: ShieldCheck },
@@ -584,31 +598,45 @@ export function SettingsPage() {
                 No accounts connected to {workspace.name} yet.
               </p>
             ) : (
-              <ul className="mt-3 space-y-2">
-                {connections.map((conn) => (
-                  <li key={conn.id} className="studio-sunken flex flex-wrap items-center justify-between gap-3 p-3.5 text-sm">
-                    <div className="min-w-0">
-                      <p className="font-semibold">
-                        {conn.account_name}{" "}
-                        <span className="font-mono-num text-xs font-normal" style={{ color: "var(--ink-secondary)" }}>
-                          ({conn.channel} · {conn.account_id})
-                        </span>
-                      </p>
-                      <p className="text-xs">
-                        <span className="font-semibold" style={{ color: connectionStatusLabel(conn).tone }}>
-                          {connectionStatusLabel(conn).text}
-                        </span>
-                        <span className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
-                          {" "}· Last successful sync: {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : "never"}
-                        </span>
-                      </p>
-                      {(conn.last_error || conn.latestSync?.error) && conn.liveSync && (
-                        <p className="mt-1 break-words text-xs" style={{ color: "var(--status-danger)" }}>
-                          {conn.last_error || conn.latestSync?.error}
+              <div className="mt-3">
+                <ConnectionsList
+                  connections={connections}
+                  brands={brands}
+                  canEdit={workspace.role !== "viewer"}
+                  onAssign={(connectionIds, brandId) =>
+                    run(
+                      brandId ? `Assigned ${connectionIds.length} account${connectionIds.length === 1 ? "" : "s"}` : "Brand removed",
+                      () =>
+                        apiFetch(`/api/w/${workspace.id}/brands/assign`, {
+                          method: "POST",
+                          body: JSON.stringify({ connectionIds, brandId }),
+                        }),
+                    )
+                  }
+                  renderStatus={(c) => {
+                    const conn = c as ConnectionItem;
+                    return (
+                      <>
+                        <p className="text-xs">
+                          <span className="font-semibold" style={{ color: connectionStatusLabel(conn).tone }}>
+                            {connectionStatusLabel(conn).text}
+                          </span>
+                          <span className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                            {" "}· Last successful sync: {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : "never"}
+                          </span>
                         </p>
-                      )}
-                    </div>
-                    <div className="flex gap-2">
+                        {(conn.last_error || conn.latestSync?.error) && conn.liveSync && (
+                          <p className="mt-1 break-words text-xs" style={{ color: "var(--status-danger)" }}>
+                            {conn.last_error || conn.latestSync?.error}
+                          </p>
+                        )}
+                      </>
+                    );
+                  }}
+                  renderActions={(c) => {
+                    const conn = c as ConnectionItem;
+                    return (
+                      <>
                       {conn.status === "needs_reauth" && CHANNEL_PROVIDER[conn.channel] && (
                         <button
                           type="button"
@@ -644,13 +672,25 @@ export function SettingsPage() {
                       >
                         <Trash size={14} aria-hidden="true" />
                       </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+                      </>
+                    );
+                  }}
+                />
+              </div>
             )}
           </section>
         </div>
+      )}
+
+      {activeTab === "brands" && (
+        <BrandsPanel
+          workspaceId={workspace.id}
+          workspaceName={workspace.name}
+          role={workspace.role}
+          connections={connections}
+          onChanged={loadAll}
+          refreshWorkspaces={refreshWorkspaces}
+        />
       )}
 
       {/* TAB 2: TEAM MEMBERS & SCOPED INVITES */}

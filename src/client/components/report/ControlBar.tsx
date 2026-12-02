@@ -1,8 +1,8 @@
 import { ArrowClockwise, CaretDown, FilePdf, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
-import type { AccountOption, CampaignOption, ReportPreset, ReportResponse } from "../../../core/report-types.ts";
-import { channelLabel, isPaidChannel, isSocialChannel, isWebChannel, money, rangeLabel, relativeTime } from "./format.ts";
+import type { CampaignOption, ReportPreset, ReportResponse } from "../../../core/report-types.ts";
+import { AccountPicker, BrandPicker } from "./AccountPicker.tsx";
+import { channelLabel, money, rangeLabel, relativeTime } from "./format.ts";
 import { PRESETS, type ReportState } from "./useReportState.ts";
 
 const STALE_MS = 36 * 3600 * 1000;
@@ -30,6 +30,8 @@ export function ControlBar({
 
   const accounts = report?.options.accounts ?? [];
   const campaigns = report?.options.campaigns ?? [];
+  // Older servers may not send brands yet.
+  const brands = report?.options.brands ?? [];
 
   return (
     <div className="no-print space-y-3">
@@ -122,9 +124,22 @@ export function ControlBar({
       </div>
 
       {accounts.length > 0 && (
+        <BrandPicker
+          brands={brands}
+          accounts={accounts}
+          selected={query.brandIds ?? []}
+          onChange={state.setBrands}
+          currency={report?.currency ?? "USD"}
+          workspaceId={workspaceId}
+        />
+      )}
+
+      {accounts.length > 0 && (
         <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
           <AccountPicker
             accounts={accounts}
+            brands={brands}
+            selectedBrandIds={query.brandIds ?? []}
             selected={query.accountIds ?? []}
             onChange={state.setAccounts}
             currency={report?.currency ?? "USD"}
@@ -175,143 +190,6 @@ function FreshnessBadge({ report }: { report: ReportResponse }) {
       {failed > 0 && ` · ${failed} failed`}
       <span className="sr-only">{detail}</span>
     </span>
-  );
-}
-
-type PortfolioTab = "all" | "paid" | "web" | "social";
-
-function accountStat(a: AccountOption, currency: string): string {
-  if (a.syncStatus === "queued" || a.syncStatus === "running") {
-    return `Syncing${a.syncProgress ? ` ${a.syncProgress}` : ""}`;
-  }
-  if (a.lastError || a.status === "needs_reauth") return a.status === "needs_reauth" ? "Reconnect needed" : "Sync error";
-  if (a.spend > 0) return money(a.spend, currency);
-  if (a.lastSyncedAt) return "No spend in range";
-  return a.liveSync ? "Pending sync" : "CSV upload";
-}
-
-function AccountPicker({
-  accounts,
-  selected,
-  onChange,
-  currency,
-  workspaceId,
-}: {
-  accounts: AccountOption[];
-  selected: string[];
-  onChange: (ids: string[]) => void;
-  currency: string;
-  workspaceId: string;
-}) {
-  const [tab, setTab] = useState<PortfolioTab>("all");
-  const [q, setQ] = useState("");
-  const counts = {
-    all: accounts.length,
-    paid: accounts.filter((a) => isPaidChannel(a.channel)).length,
-    web: accounts.filter((a) => isWebChannel(a.channel)).length,
-    social: accounts.filter((a) => isSocialChannel(a.channel)).length,
-  };
-  const visible = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    return accounts
-      .filter((a) => {
-        if (tab === "paid" && !isPaidChannel(a.channel)) return false;
-        if (tab === "web" && !isWebChannel(a.channel)) return false;
-        if (tab === "social" && !isSocialChannel(a.channel)) return false;
-        if (needle && !`${a.accountName} ${a.accountId}`.toLowerCase().includes(needle)) return false;
-        return true;
-      })
-      .sort((a, b) => b.spend - a.spend || a.accountName.localeCompare(b.accountName));
-  }, [accounts, tab, q]);
-
-  const toggle = (id: string) => onChange(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
-
-  return (
-    <section aria-label="Accounts" className="studio-surface p-3 sm:p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">
-          Accounts{" "}
-          <span className="font-normal" style={{ color: "var(--ink-secondary)" }}>
-            {selected.length === 0 ? "(all)" : `(${selected.length} selected)`}
-          </span>
-        </h2>
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {selected.length > 0 && (
-            <button type="button" onClick={() => onChange([])} className="min-h-[36px] font-semibold underline" style={{ color: "var(--brand-teal)" }}>
-              Show all
-            </button>
-          )}
-          <Link to={`/w/${workspaceId}/settings?tab=connections`} className="underline" style={{ color: "var(--ink-secondary)" }}>
-            Connect more
-          </Link>
-        </div>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <div role="tablist" aria-label="Account type" className="flex flex-wrap gap-1">
-          {(
-            [
-              ["all", "All"],
-              ["paid", "Ad accounts"],
-              ["web", "GA4"],
-              ["social", "Social"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              onClick={() => setTab(id)}
-              className="min-h-[36px] rounded-md px-2.5 text-xs font-semibold"
-              style={{
-                backgroundColor: tab === id ? "var(--brand-teal-tint)" : "transparent",
-                color: tab === id ? "var(--brand-teal)" : "var(--ink-secondary)",
-              }}
-            >
-              {label} ({counts[id]})
-            </button>
-          ))}
-        </div>
-        {accounts.length > 6 && (
-          <label className="relative flex-1 sm:max-w-[14rem]">
-            <span className="sr-only">Search accounts</span>
-            <MagnifyingGlass size={14} aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2" style={{ color: "var(--ink-secondary)" }} />
-            <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search accounts" className="studio-input py-1 pl-8 text-xs" />
-          </label>
-        )}
-      </div>
-      <ul className="mt-3 flex max-h-48 flex-wrap gap-2 overflow-y-auto pr-1">
-        {visible.map((a) => {
-          const active = selected.includes(a.accountId);
-          const bad = Boolean(a.lastError) || a.status === "needs_reauth";
-          return (
-            <li key={a.connectionId}>
-              <button
-                type="button"
-                aria-pressed={active}
-                onClick={() => toggle(a.accountId)}
-                title={a.lastError || `${a.accountName} (${a.accountId})`}
-                className="flex min-h-[44px] flex-col items-start rounded-lg border px-3 py-1.5 text-left text-xs"
-                style={{
-                  borderColor: active ? "var(--brand-teal)" : bad ? "var(--status-danger)" : "var(--border-subtle)",
-                  backgroundColor: active ? "var(--brand-teal-tint)" : "var(--bg-sunken)",
-                }}
-              >
-                <span className="font-semibold">{a.accountName}</span>
-                <span className="font-mono-num text-[11px]" style={{ color: bad ? "var(--status-danger)" : "var(--ink-secondary)" }}>
-                  {channelLabel(a.channel)} · {accountStat(a, currency)}
-                </span>
-              </button>
-            </li>
-          );
-        })}
-        {visible.length === 0 && (
-          <li className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-            No accounts match.
-          </li>
-        )}
-      </ul>
-    </section>
   );
 }
 
