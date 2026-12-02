@@ -28,6 +28,12 @@ export const DashboardWidgetSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     id: z.string(),
+    type: z.literal("campaign_table"),
+    title: z.string(),
+    limit: z.number().int().min(5).max(50).default(25),
+  }),
+  z.object({
+    id: z.string(),
     type: z.literal("creative_strip"),
     title: z.string(),
     sourceType: z.enum(["all", "paid", "organic"]).default("all"),
@@ -48,7 +54,8 @@ export const DashboardSpecSchema = z.object({
   version: z.literal("1.0").default("1.0"),
   title: z.string().min(2).max(120),
   description: z.string().max(400).optional(),
-  defaultDateRangeDays: z.number().int().min(7).max(90).default(30),
+  defaultDateRangeDays: z.number().int().min(7).max(365).default(30),
+  accountIds: z.array(z.string()).optional(),
   attributionWindow: z.string().default("7d_click_1d_view"),
   widgets: z.array(DashboardWidgetSchema).min(1).max(8),
 });
@@ -136,6 +143,21 @@ export function composeDashboardFromPrompt(prompt: string): DashboardSpec {
     });
   }
 
+  if (
+    lower.includes("campaign") ||
+    lower.includes("overview") ||
+    lower.includes("performance") ||
+    lower.includes("comprehensive") ||
+    lower.includes("all ")
+  ) {
+    widgets.push({
+      id: "w_campaigns",
+      type: "campaign_table",
+      title: "Campaign Performance Breakdown",
+      limit: 25,
+    });
+  }
+
   widgets.push({
     id: "w_channels",
     type: "channel_table",
@@ -145,9 +167,11 @@ export function composeDashboardFromPrompt(prompt: string): DashboardSpec {
 
   const days = lower.includes("7 day") || lower.includes("week")
     ? 7
-    : lower.includes("90 day") || lower.includes("quarter") || lower.includes("q4")
-      ? 90
-      : 30;
+    : lower.includes("2026") || lower.includes("2025") || lower.includes("ytd") || lower.includes("year") || lower.includes("365") || lower.includes("all time")
+      ? 365
+      : lower.includes("90 day") || lower.includes("quarter") || lower.includes("q4")
+        ? 90
+        : 30;
 
   return {
     version: "1.0",

@@ -1,4 +1,4 @@
-import { Code, Copy, ShareNetwork, Trash } from "@phosphor-icons/react";
+import { ArrowClockwise, Code, Copy, ShareNetwork, Trash } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { useOutletContext, useSearchParams } from "react-router-dom";
 import {
@@ -17,7 +17,8 @@ import {
 import type { DashboardSpec } from "../../core/dashboard-spec.ts";
 import { StudioChartTooltip } from "../components/StudioTooltip.tsx";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
-import { apiFetch, formatMoney } from "../lib/api.ts";
+import { apiFetch, formatMoney, formatNumber } from "../lib/api.ts";
+import type { PortfolioAccountSummary } from "./OverviewPage.tsx";
 
 interface CreativeThumbRow {
   id: string;
@@ -45,9 +46,11 @@ interface SavedDashboard {
 
 interface OverviewSlice {
   currency: string;
+  accounts: PortfolioAccountSummary[];
   totals: Record<string, number>;
   trend: Array<{ label: string; metrics: Record<string, number> }>;
   byChannel: Array<{ key: string; label: string; metrics: Record<string, number> }>;
+  byCampaign: Array<{ key: string; label: string; currency?: string; metrics: Record<string, number> }>;
 }
 
 export function DashboardsPage() {
@@ -56,6 +59,8 @@ export function DashboardsPage() {
   const [dashboards, setDashboards] = useState<SavedDashboard[]>([]);
   const [slice, setSlice] = useState<OverviewSlice | null>(null);
   const [creatives, setCreatives] = useState<CreativeThumbRow[]>([]);
+  const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
+  const [syncing, setSyncing] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [generating, setGenerating] = useState(false);
   const [inspectWidgetId, setInspectWidgetId] = useState<string | null>(null);
@@ -65,16 +70,32 @@ export function DashboardsPage() {
 
   const selectedId = params.get("id") || dashboards[0]?.id;
   const activeDash = dashboards.find((d) => d.id === selectedId) || dashboards[0];
+  const effectiveDays = activeDash ? Math.max(days, activeDash.spec.defaultDateRangeDays || 30) : days;
+  const effectiveAccountIds =
+    selectedAccounts.length > 0 ? selectedAccounts : activeDash?.spec.accountIds || [];
 
-  const loadAll = async () => {
+  const loadAll = async (overrideAccounts?: string[]) => {
     setLoading(true);
     try {
-      const [dRes, ovRes, crRes] = await Promise.all([
-        apiFetch<{ dashboards: SavedDashboard[] }>(`/api/w/${workspace.id}/dashboards`),
-        apiFetch<OverviewSlice>(`/api/w/${workspace.id}/overview?days=${days}`),
-        apiFetch<{ creatives: CreativeThumbRow[] }>(`/api/w/${workspace.id}/creatives?days=${days}`),
-      ]);
+      const dRes = await apiFetch<{ dashboards: SavedDashboard[] }>(`/api/w/${workspace.id}/dashboards`);
       setDashboards(dRes.dashboards);
+      const nextDash =
+        dRes.dashboards.find((d) => d.id === (params.get("id") || dRes.dashboards[0]?.id)) ||
+        dRes.dashboards[0];
+      const queryDays = nextDash ? Math.max(days, nextDash.spec.defaultDateRangeDays || 30) : days;
+      const acctIds =
+        overrideAccounts !== undefined
+          ? overrideAccounts
+          : selectedAccounts.length > 0
+            ? selectedAccounts
+            : nextDash?.spec.accountIds || [];
+      const qs = new URLSearchParams({ days: String(queryDays) });
+      if (acctIds.length > 0) qs.set("accountIds", acctIds.join(","));
+
+      const [ovRes, crRes] = await Promise.all([
+        apiFetch<OverviewSlice>(`/api/w/${workspace.id}/overview?${qs.toString()}`),
+        apiFetch<{ creatives: CreativeThumbRow[] }>(`/api/w/${workspace.id}/creatives?days=${queryDays}`),
+      ]);
       setSlice(ovRes);
       setCreatives(crRes.creatives);
     } finally {
@@ -84,7 +105,26 @@ export function DashboardsPage() {
 
   useEffect(() => {
     void loadAll();
-  }, [workspace.id, days]);
+  }, [workspace.id, days, selectedId, selectedAccounts]);
+
+  const handleSyncAll = async () => {
+    setSyncing(true);
+    try {
+      await apiFetch(`/api/w/${workspace.id}/sync-all`, {
+        method: "POST",
+        body: JSON.stringify({ days: 365 }),
+      });
+      await loadAll();
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const toggleAccount = (accountId: string) => {
+    setSelectedAccounts((prev) =>
+      prev.includes(accountId) ? prev.filter((id) => id !== accountId) : [...prev, accountId],
+    );
+  };
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,12 +166,52 @@ export function DashboardsPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-medium md:text-3xl">Dynamic Dashboards</h1>
-        <p className="mt-1 text-sm" style={{ color: "var(--ink-secondary)" }}>
-          Prompt a custom cross-channel view here or via Claude, ChatGPT, and Gemini MCP (<code className="font-mono-num">render_dashboard</code>). Every widget binds to the Semantic Layer.
-        </p>
+      <div className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
+        <div>
+          <h1 className="font-display text-2xl font-medium md:text-3xl">Dynamic Dashboards</h1>
+          <p className="mt-1 text-sm" style={{ color: "var(--ink-secondary)" }}>
+            Filter by any connected portfolio below or prompt a custom cross-channel view ({effectiveDays}d window).
+          </p>
+        </div>
+        <button type="button" disabled={syncing} onClick={() => void handleSyncAll()} className="btn-teal shrink-0">
+          <ArrowClockwise size={16} className={syncing ? "animate-spin" : ""} aria-hidden="true" />
+          {syncing ? "Syncing Live Data..." : "Sync Live Data"}
+        </button>
       </div>
+
+      {slice && slice.accounts.length > 0 && (
+        <div className="studio-surface flex flex-wrap items-center gap-2 p-3">
+          <button
+            type="button"
+            onClick={() => setSelectedAccounts([])}
+            className="min-h-[38px] rounded-lg border px-3 py-1.5 text-xs font-semibold"
+            style={{
+              borderColor: effectiveAccountIds.length === 0 ? "var(--brand-teal)" : "var(--border-subtle)",
+              backgroundColor: effectiveAccountIds.length === 0 ? "var(--brand-teal-tint)" : "var(--bg-sunken)",
+            }}
+          >
+            All Portfolios ({slice.accounts.length})
+          </button>
+          {slice.accounts.map((acc) => {
+            const active = effectiveAccountIds.includes(acc.accountId);
+            return (
+              <button
+                key={acc.connectionId}
+                type="button"
+                onClick={() => toggleAccount(acc.accountId)}
+                className="min-h-[38px] rounded-lg border px-3 py-1.5 text-xs font-medium"
+                style={{
+                  borderColor: active ? "var(--brand-teal)" : "var(--border-subtle)",
+                  backgroundColor: active ? "var(--brand-teal-tint)" : "var(--bg-sunken)",
+                }}
+              >
+                {acc.accountName}
+                {acc.metrics.spend > 0 ? ` · ${formatMoney(acc.metrics.spend, acc.currency)}` : ""}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <form onSubmit={handleGenerate} className="studio-surface flex flex-col gap-2 p-3 sm:flex-row">
         <label htmlFor="dash-prompt" className="sr-only">
@@ -346,6 +426,45 @@ export function DashboardsPage() {
                           </AreaChart>
                         )}
                       </ResponsiveContainer>
+                    </div>
+                  )}
+
+                  {widget.type === "campaign_table" && (
+                    <div className="mt-4 overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead>
+                          <tr style={{ backgroundColor: "var(--bg-sunken)", color: "var(--ink-secondary)" }}>
+                            <th className="px-3 py-2">Campaign</th>
+                            <th className="px-3 py-2 text-right">Spend</th>
+                            <th className="px-3 py-2 text-right">Impr.</th>
+                            <th className="px-3 py-2 text-right">Clicks</th>
+                            <th className="px-3 py-2 text-right">Conv.</th>
+                            <th className="px-3 py-2 text-right">ROAS</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(slice.byCampaign || []).slice(0, widget.limit || 25).map((row) => (
+                            <tr key={row.key} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                              <td className="max-w-xs truncate px-3 py-2 font-medium" title={row.label}>
+                                {row.label}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num">
+                                {formatMoney(row.metrics.spend || 0, row.currency || slice.currency)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num">
+                                {formatNumber(row.metrics.impressions || 0)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num">
+                                {formatNumber(row.metrics.clicks || 0)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num">
+                                {formatNumber(row.metrics.conversions || 0)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num">{row.metrics.roas || 0}x</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   )}
 

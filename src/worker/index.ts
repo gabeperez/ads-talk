@@ -3,7 +3,7 @@ import { z } from "zod";
 import { CONNECTOR_CATALOG, getConnectorMeta } from "../connectors/base.ts";
 import { executeApprovedPlanPaused } from "../connectors/campaign-executor.ts";
 import { ingestCsvPayload } from "../connectors/csv-ingester.ts";
-import { syncConnection } from "../connectors/platform-sync.ts";
+import { syncConnection, syncWorkspaceConnections } from "../connectors/platform-sync.ts";
 import { tagCreativeAsset } from "../core/creative-tagger.ts";
 import {
   createId,
@@ -725,10 +725,11 @@ app.delete("/api/w/:wsId/connections/:connId", async (c) => {
 app.post("/api/w/:wsId/connections/:connId/sync", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("editor");
-  const body = (await c.req.json().catch(() => ({}))) as { startDate?: string; endDate?: string };
+  const body = (await c.req.json().catch(() => ({}))) as { startDate?: string; endDate?: string; days?: number };
   const endDate = body.endDate || new Date().toISOString().slice(0, 10);
+  const days = Math.min(365, Math.max(7, Number(body.days || 365)));
   const startDate =
-    body.startDate || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    body.startDate || new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   const result = await syncConnection({
     wdb,
@@ -737,8 +738,42 @@ app.post("/api/w/:wsId/connections/:connId/sync", async (c) => {
     connectionId: c.req.param("connId"),
     startDate,
     endDate,
+    oauthRefresh: {
+      googleClientId: c.env.GOOGLE_CLIENT_ID,
+      googleClientSecret: c.env.GOOGLE_CLIENT_SECRET,
+    },
   });
   return c.json({ result });
+});
+
+app.post("/api/w/:wsId/sync-all", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    startDate?: string;
+    endDate?: string;
+    days?: number;
+    connectionIds?: string[];
+  };
+  const endDate = body.endDate || new Date().toISOString().slice(0, 10);
+  const days = Math.min(365, Math.max(7, Number(body.days || 365)));
+  const startDate =
+    body.startDate || new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+  const results = await syncWorkspaceConnections({
+    wdb,
+    storage: c.env.STORAGE,
+    vault: getVault(c.env),
+    startDate,
+    endDate,
+    connectionIds: body.connectionIds,
+    oauthRefresh: {
+      googleClientId: c.env.GOOGLE_CLIENT_ID,
+      googleClientSecret: c.env.GOOGLE_CLIENT_SECRET,
+    },
+  });
+  const totalRows = results.reduce((sum, r) => sum + r.rowsUpserted, 0);
+  return c.json({ ok: true, startDate, endDate, totalRows, results });
 });
 
 app.post("/api/w/:wsId/ingest/csv", async (c) => {
@@ -885,7 +920,16 @@ app.get("/api/w/:wsId/media/:key{.*}", async (c) => {
 // ---------------------------------------------------------------------------
 function resolveDateWindow(c: { req: { query: (k: string) => string | undefined } }) {
   const endDate = c.req.query("endDate") || new Date().toISOString().slice(0, 10);
-  const days = Number(c.req.query("days") || 30);
+  const rawDays = c.req.query("days") || "30";
+  if (rawDays === "ytd") {
+    const startDate = `${endDate.slice(0, 4)}-01-01`;
+    const diffDays = Math.max(
+      1,
+      Math.round((new Date(`${endDate}T00:00:00Z`).getTime() - new Date(`${startDate}T00:00:00Z`).getTime()) / 86_400_000) + 1,
+    );
+    return { startDate, endDate, days: diffDays };
+  }
+  const days = Math.min(365, Math.max(1, Number(rawDays) || 30));
   const startDate =
     c.req.query("startDate") ||
     new Date(new Date(`${endDate}T00:00:00Z`).getTime() - (days - 1) * 86_400_000)
@@ -897,13 +941,60 @@ function resolveDateWindow(c: { req: { query: (k: string) => string | undefined 
 app.get("/api/w/:wsId/overview", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   const { startDate, endDate } = resolveDateWindow(c);
+  const rawAccountIds = c.req.query("accountIds") || c.req.query("accountId") || "";
+  const accountIds = rawAccountIds
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const accountFilter = accountIds.length > 0 ? { accountIds } : {};
 
-  const [byDate, byChannel, topCreatives, fatigued] = await Promise.all([
-    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "date", limit: 90 }),
-    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "channel", limit: 20 }),
+  const [connections, byAccount, byDate, byChannel, byCampaign, topCreatives, fatigued] = await Promise.all([
+    wdb.all<{
+      id: string;
+      channel: string;
+      account_id: string;
+      account_name: string;
+      status: string;
+      last_synced_at: string | null;
+      last_error: string | null;
+    }>(
+      `SELECT id, channel, account_id, account_name, status, last_synced_at, last_error
+       FROM connections WHERE workspace_id = ? ORDER BY created_at ASC`,
+    ),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "account", limit: 50 }),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "date", limit: 366, ...accountFilter }),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "channel", limit: 20, ...accountFilter }),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "campaign", limit: 50, ...accountFilter }),
     getTopCreatives(wdb, { startDate, endDate, sourceType: "all", sortBy: "spend", limit: 12 }),
     detectThreeDayFatigue(wdb, endDate),
   ]);
+
+  const metricsByAccount = new Map(byAccount.rows.map((r) => [r.key, r]));
+  const accounts = connections.map((conn) => {
+    const agg = metricsByAccount.get(conn.account_id);
+    return {
+      connectionId: conn.id,
+      channel: conn.channel,
+      accountId: conn.account_id,
+      accountName: conn.account_name,
+      status: conn.status,
+      lastSyncedAt: conn.last_synced_at,
+      lastError: conn.last_error,
+      currency: agg?.currency || byDate.currency,
+      metrics: agg?.metrics || {
+        spend: 0,
+        impressions: 0,
+        reach: 0,
+        clicks: 0,
+        conversions: 0,
+        revenue: 0,
+        sessions: 0,
+        roas: 0,
+        cpa: 0,
+        ctr: 0,
+      },
+    };
+  });
 
   const pendingApprovals = await wdb.first<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM campaign_plans WHERE workspace_id = ? AND status = 'pending_approval'`,
@@ -913,9 +1004,12 @@ app.get("/api/w/:wsId/overview", async (c) => {
     dateRange: { startDate, endDate },
     currency: byDate.currency,
     attributionWindow: byDate.attributionWindow,
+    selectedAccountIds: accountIds,
+    accounts,
     totals: byDate.totals,
     trend: byDate.rows,
     byChannel: byChannel.rows,
+    byCampaign: byCampaign.rows,
     boostCandidates: topCreatives.filter((item) => item.boostCandidate).slice(0, 5),
     fatigueWatch: fatigued,
     pendingApprovalCount: Number(pendingApprovals?.cnt || 0),
@@ -1067,6 +1161,21 @@ app.post("/api/w/:wsId/dashboards/generate", async (c) => {
 
   const spec = DashboardSpecSchema.parse(composeDashboardFromPrompt(body.prompt));
   if (body.title) spec.title = body.title;
+
+  // Auto-bind portfolio/account names mentioned in the prompt (e.g. "SCM", "HardMute")
+  const conns = await wdb.all<{ account_id: string; account_name: string }>(
+    `SELECT account_id, account_name FROM connections WHERE workspace_id = ?`,
+  );
+  const lowerPrompt = body.prompt.toLowerCase();
+  const matchedIds = conns
+    .filter((conn) => {
+      const name = conn.account_name.trim().toLowerCase();
+      return name.length >= 2 && lowerPrompt.includes(name);
+    })
+    .map((conn) => conn.account_id);
+  if (matchedIds.length > 0) {
+    spec.accountIds = matchedIds;
+  }
 
   const id = createId("dsh");
   await wdb.insert("dashboards", {

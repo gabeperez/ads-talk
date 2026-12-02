@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { z } from "zod";
+import { syncWorkspaceConnections } from "../connectors/platform-sync.ts";
 import { createId, randomToken, sha256Hex } from "../core/crypto.ts";
 import type { ChannelId, EnvBindings } from "../core/types.ts";
 import { AccessDeniedError, NotFoundError, WorkspaceDB } from "../core/workspace-db.ts";
@@ -740,5 +741,29 @@ export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: 
   // Delete pending selection immediately after confirmation
   await c.env.DB.prepare(`DELETE FROM platform_oauth_pending WHERE id = ?`).bind(row.id).run();
 
-  return c.json({ ok: true, connectedCount: createdIds.length, connectionIds: createdIds }, 201);
+  // Immediately pull the last 365 days of live performance data for every newly connected account
+  const endDate = new Date().toISOString().slice(0, 10);
+  const startDate = new Date(Date.now() - 364 * 86_400_000).toISOString().slice(0, 10);
+  const syncResults = await syncWorkspaceConnections({
+    wdb,
+    storage: c.env.STORAGE,
+    vault,
+    startDate,
+    endDate,
+    connectionIds: createdIds,
+    oauthRefresh: {
+      googleClientId: c.env.GOOGLE_CLIENT_ID,
+      googleClientSecret: c.env.GOOGLE_CLIENT_SECRET,
+    },
+  });
+
+  return c.json(
+    {
+      ok: true,
+      connectedCount: createdIds.length,
+      connectionIds: createdIds,
+      syncResults,
+    },
+    201,
+  );
 }

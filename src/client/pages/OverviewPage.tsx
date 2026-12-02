@@ -1,12 +1,14 @@
 import {
+  ArrowClockwise,
   ArrowUpRight,
   ChartLineUp,
+  CheckCircle,
   Flame,
   PlugsConnected,
   ShieldWarning,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useOutletContext } from "react-router-dom";
 import {
   Area,
@@ -21,10 +23,35 @@ import { StudioChartTooltip } from "../components/StudioTooltip.tsx";
 import type { WorkspaceOutletContext } from "../components/WorkspaceLayout.tsx";
 import { ApiError, apiFetch, formatMoney, formatNumber } from "../lib/api.ts";
 
+export interface PortfolioAccountSummary {
+  connectionId: string;
+  channel: string;
+  accountId: string;
+  accountName: string;
+  status: string;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  currency: string;
+  metrics: {
+    spend: number;
+    impressions: number;
+    reach: number;
+    clicks: number;
+    conversions: number;
+    revenue: number;
+    sessions: number;
+    roas: number;
+    cpa: number;
+    ctr: number;
+  };
+}
+
 interface OverviewData {
   dateRange: { startDate: string; endDate: string };
   currency: string;
   attributionWindow: string;
+  selectedAccountIds: string[];
+  accounts: PortfolioAccountSummary[];
   totals: {
     spend: number;
     revenue: number;
@@ -34,15 +61,23 @@ interface OverviewData {
     ctr: number;
     reach: number;
     impressions: number;
+    clicks: number;
+    sessions: number;
     conversions: number;
     monthlyBudgetTarget: number | null;
     budgetPacingPct: number | null;
   };
-  trend: Array<{ label: string; metrics: { spend: number; revenue: number; cpa: number } }>;
+  trend: Array<{ label: string; metrics: { spend: number; revenue: number; cpa: number; clicks: number; impressions: number } }>;
   byChannel: Array<{
     key: string;
     label: string;
-    metrics: { spend: number; revenue: number; conversions: number; cpa: number; roas: number; ctr: number };
+    metrics: { spend: number; revenue: number; conversions: number; cpa: number; roas: number; ctr: number; impressions: number; clicks: number; sessions: number };
+  }>;
+  byCampaign: Array<{
+    key: string;
+    label: string;
+    currency: string;
+    metrics: { spend: number; revenue: number; conversions: number; cpa: number; roas: number; ctr: number; impressions: number; clicks: number };
   }>;
   boostCandidates: Array<{
     id: string;
@@ -65,28 +100,93 @@ interface ExplainData {
   primaryDriver: { factor: string; impactPct: number };
 }
 
+const CHANNEL_LABELS: Record<string, string> = {
+  meta_ads: "Meta Ads",
+  ga4: "GA4",
+  facebook_organic: "FB Page",
+  instagram_organic: "Instagram",
+  youtube_organic: "YouTube",
+  google_ads: "Google Ads",
+  tiktok_ads: "TikTok Ads",
+  linkedin_ads: "LinkedIn Ads",
+  x_ads: "X Ads",
+};
+
 export function OverviewPage() {
-  const { workspace, days } = useOutletContext<WorkspaceOutletContext>();
+  const { workspace, days, setDays } = useOutletContext<WorkspaceOutletContext>();
   const navigate = useNavigate();
   const [data, setData] = useState<OverviewData | null>(null);
   const [explain, setExplain] = useState<ExplainData | null>(null);
+  const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
   const [prompt, setPrompt] = useState("");
   const [buildingDash, setBuildingDash] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const autoSyncedRef = useRef<string | null>(null);
+
+  const loadOverview = useCallback(
+    async (accountFilter: string[]) => {
+      setError(null);
+      const qs = new URLSearchParams({ days: String(days) });
+      if (accountFilter.length > 0) qs.set("accountIds", accountFilter.join(","));
+      const [ov, ex] = await Promise.all([
+        apiFetch<OverviewData>(`/api/w/${workspace.id}/overview?${qs.toString()}`),
+        apiFetch<ExplainData>(`/api/w/${workspace.id}/explain-change?days=${days}`),
+      ]);
+      setData(ov);
+      setExplain(ex);
+      return ov;
+    },
+    [workspace.id, days],
+  );
+
+  const runSyncAll = useCallback(
+    async (silent = false) => {
+      setSyncing(true);
+      if (!silent) setSyncNotice("Pulling live metrics and campaigns from your connected accounts...");
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          totalRows: number;
+          results: Array<{ accountName: string; channel: string; rowsUpserted: number; error?: string }>;
+        }>(`/api/w/${workspace.id}/sync-all`, {
+          method: "POST",
+          body: JSON.stringify({ days: 365 }),
+        });
+        const errs = res.results.filter((r) => r.error);
+        if (errs.length > 0) {
+          setSyncNotice(
+            `Synced ${res.totalRows} rows across ${res.results.length - errs.length} accounts (${errs.map((e) => `${e.accountName}: ${e.error}`).join("; ")}).`,
+          );
+        } else {
+          setSyncNotice(
+            `Synced ${res.totalRows} live metric rows across ${res.results.length} connected accounts (last 365 days).`,
+          );
+        }
+        await loadOverview(selectedAccounts);
+      } catch (err) {
+        setSyncNotice(err instanceof ApiError ? err.message : "Sync failed");
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [workspace.id, loadOverview, selectedAccounts],
+  );
 
   useEffect(() => {
     let active = true;
     setLoading(true);
-    setError(null);
-    Promise.all([
-      apiFetch<OverviewData>(`/api/w/${workspace.id}/overview?days=${days}`),
-      apiFetch<ExplainData>(`/api/w/${workspace.id}/explain-change?days=${days}`),
-    ])
-      .then(([ov, ex]) => {
+    loadOverview(selectedAccounts)
+      .then((ov) => {
         if (!active) return;
-        setData(ov);
-        setExplain(ex);
+        // Auto-sync once per workspace if any connected account has never been synced yet
+        const hasUnsynced = ov.accounts.some((a) => !a.lastSyncedAt && a.status !== "error");
+        if (hasUnsynced && autoSyncedRef.current !== workspace.id) {
+          autoSyncedRef.current = workspace.id;
+          void runSyncAll(false);
+        }
       })
       .catch((err) => {
         if (active) setError(err instanceof ApiError ? err.message : "Failed to load overview");
@@ -97,7 +197,13 @@ export function OverviewPage() {
     return () => {
       active = false;
     };
-  }, [workspace.id, days]);
+  }, [workspace.id, days, selectedAccounts, loadOverview, runSyncAll]);
+
+  const toggleAccount = (accountId: string) => {
+    setSelectedAccounts((prev) =>
+      prev.includes(accountId) ? prev.filter((id) => id !== accountId) : [...prev, accountId],
+    );
+  };
 
   const handleQuickDashboard = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -114,11 +220,11 @@ export function OverviewPage() {
     }
   };
 
-  if (loading) {
+  if (loading && !data) {
     return (
       <div className="space-y-4">
         <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
-          Loading verified metrics for {workspace.name}...
+          Loading live portfolio metrics for {workspace.name}...
         </p>
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
           {[1, 2, 3, 4, 5].map((i) => (
@@ -142,60 +248,201 @@ export function OverviewPage() {
     );
   }
 
-  const hasData = data.totals.spend > 0 || data.totals.revenue > 0 || data.totals.impressions > 0 || data.totals.reach > 0;
+  const hasData =
+    data.totals.spend > 0 ||
+    data.totals.revenue > 0 ||
+    data.totals.impressions > 0 ||
+    data.totals.reach > 0 ||
+    data.totals.sessions > 0;
 
   return (
     <div className="space-y-6">
+      {/* Header + Sync Live Data */}
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
         <div>
-          <h1 className="font-display text-2xl font-medium md:text-3xl">Command Center</h1>
+          <h1 className="font-display text-2xl font-medium md:text-3xl">Live Portfolio Dashboard</h1>
           <p className="mt-1 font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
-            {data.dateRange.startDate} to {data.dateRange.endDate} · Attribution: {data.attributionWindow}
+            {data.dateRange.startDate} to {data.dateRange.endDate} · {data.accounts.length} connected{" "}
+            {data.accounts.length === 1 ? "portfolio" : "portfolios"} · Attribution: {data.attributionWindow}
           </p>
         </div>
-        {data.pendingApprovalCount > 0 && (
-          <Link to={`/w/${workspace.id}/approvals`} className="btn-primary">
-            <ShieldWarning size={18} aria-hidden="true" />
-            {data.pendingApprovalCount} Pending Approval{data.pendingApprovalCount > 1 ? "s" : ""}
-          </Link>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {days < 365 && (
+            <button
+              type="button"
+              onClick={() => setDays(365)}
+              className="btn-secondary min-h-[42px] px-3 text-xs"
+            >
+              Show Full 2026 (365d)
+            </button>
+          )}
+          {data.accounts.length > 0 && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void runSyncAll(false)}
+              className="btn-teal min-h-[42px]"
+            >
+              <ArrowClockwise size={17} className={syncing ? "animate-spin" : ""} aria-hidden="true" />
+              {syncing ? "Syncing Live Data..." : "Sync Live Data"}
+            </button>
+          )}
+          {data.pendingApprovalCount > 0 && (
+            <Link to={`/w/${workspace.id}/approvals`} className="btn-primary min-h-[42px]">
+              <ShieldWarning size={18} aria-hidden="true" />
+              {data.pendingApprovalCount} Pending Approval{data.pendingApprovalCount > 1 ? "s" : ""}
+            </Link>
+          )}
+        </div>
       </div>
 
-      {/* Prompt-to-Dashboard quick bar */}
-      <form onSubmit={handleQuickDashboard} className="studio-surface flex flex-col gap-2 p-3 sm:flex-row">
-        <label htmlFor="quick-dash-prompt" className="sr-only">
-          Build a dynamic dashboard from a question
-        </label>
-        <input
-          id="quick-dash-prompt"
-          type="text"
-          placeholder="Build a dashboard on demand, e.g. 'Compare Meta vs TikTok CPA by creative format over 30 days'"
-          className="studio-input flex-1"
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-        />
-        <button type="submit" disabled={buildingDash} className="btn-teal shrink-0">
-          <ChartLineUp size={18} aria-hidden="true" />
-          {buildingDash ? "Building..." : "Build Dashboard"}
-        </button>
-      </form>
+      {syncNotice && (
+        <div
+          className="studio-surface flex items-center justify-between gap-3 px-4 py-3 text-xs"
+          style={{ borderColor: "var(--brand-teal)" }}
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle size={16} style={{ color: "var(--brand-teal)" }} aria-hidden="true" />
+            {syncNotice}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSyncNotice(null)}
+            className="underline"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
-      {/* Honest Empty State when workspace has no synced channels or CSVs yet */}
+      {/* Interactive Portfolio / Account Picker Bar */}
+      {data.accounts.length > 0 && (
+        <section aria-label="Filter by connected portfolio" className="studio-surface p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--ink-secondary)" }}>
+              Connected Portfolios &amp; Accounts (click to filter)
+            </p>
+            <div className="flex items-center gap-3 text-xs">
+              {selectedAccounts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedAccounts([])}
+                  className="font-semibold underline"
+                  style={{ color: "var(--brand-teal)" }}
+                >
+                  Clear filter ({selectedAccounts.length} selected)
+                </button>
+              )}
+              <Link
+                to={`/w/${workspace.id}/settings?tab=connections`}
+                className="underline"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                + Connect more
+              </Link>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedAccounts([])}
+              className="flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 py-2 text-left text-xs font-semibold transition-colors"
+              style={{
+                borderColor: selectedAccounts.length === 0 ? "var(--brand-teal)" : "var(--border-subtle)",
+                backgroundColor: selectedAccounts.length === 0 ? "var(--brand-teal-tint)" : "var(--bg-sunken)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <span>All Portfolios</span>
+              <span className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                ({data.accounts.length})
+              </span>
+            </button>
+
+            {data.accounts.map((acc) => {
+              const active = selectedAccounts.includes(acc.accountId);
+              const stat =
+                acc.metrics.spend > 0
+                  ? formatMoney(acc.metrics.spend, acc.currency)
+                  : acc.metrics.sessions > 0
+                    ? `${formatNumber(acc.metrics.sessions)} sess`
+                    : acc.metrics.impressions > 0
+                      ? `${formatNumber(acc.metrics.impressions)} impr`
+                      : acc.lastError
+                        ? "Sync error"
+                        : acc.lastSyncedAt
+                          ? "0 in range"
+                          : "Pending sync";
+              return (
+                <button
+                  key={acc.connectionId}
+                  type="button"
+                  onClick={() => toggleAccount(acc.accountId)}
+                  title={acc.lastError || `${acc.accountName} (${acc.accountId})`}
+                  className="flex min-h-[44px] items-center gap-2.5 rounded-lg border px-3.5 py-2 text-left text-xs transition-colors"
+                  style={{
+                    borderColor: active
+                      ? "var(--brand-teal)"
+                      : acc.lastError
+                        ? "var(--status-danger)"
+                        : "var(--border-subtle)",
+                    backgroundColor: active ? "var(--brand-teal-tint)" : "var(--bg-sunken)",
+                  }}
+                >
+                  <div>
+                    <span className="block font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      {acc.accountName}
+                    </span>
+                    <span className="font-mono-num text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      {CHANNEL_LABELS[acc.channel] || acc.channel} · {stat}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Honest Empty State when workspace has no connections or no synced data yet */}
       {!hasData && (
-        <section className="studio-surface p-7">
-          <h2 className="font-display text-xl font-medium">No channel data ingested yet</h2>
+        <section className="studio-surface p-6">
+          <h2 className="font-display text-xl font-medium">
+            {data.accounts.length > 0
+              ? syncing
+                ? "Pulling live campaign and analytics data..."
+                : "No metrics found in this date window"
+              : "No channel data ingested yet"}
+          </h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-            Connect Meta Ads, GA4, TikTok Business MCP, Google Ads, LinkedIn, or X Ads, or drop a
-            CSV export (UTF-8 or Japanese Shift-JIS) to populate your live marketing ledger.
+            {data.accounts.length > 0
+              ? "Try switching the date range to Last 365 days (YTD) or clicking Sync Live Data to pull historical campaigns from your connected Meta, Google Analytics, and social accounts."
+              : "Connect Meta Ads, GA4, TikTok, Google Ads, LinkedIn, or X Ads via 1-click sign-in, or upload a CSV export to populate your live dashboard."}
           </p>
-          <div className="mt-5 flex flex-wrap gap-3">
-            <Link to={`/w/${workspace.id}/settings?tab=connections`} className="btn-primary">
-              <PlugsConnected size={18} aria-hidden="true" />
-              Connect Channels or Upload CSV
-            </Link>
-            <Link to={`/w/${workspace.id}/settings?tab=mcp`} className="btn-secondary">
-              Connect Claude / ChatGPT / Gemini MCP
-            </Link>
+          <div className="mt-4 flex flex-wrap gap-3">
+            {data.accounts.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void runSyncAll(false)}
+                  className="btn-primary"
+                >
+                  <ArrowClockwise size={18} className={syncing ? "animate-spin" : ""} aria-hidden="true" />
+                  {syncing ? "Syncing..." : "Sync All Connected Accounts"}
+                </button>
+                <button type="button" onClick={() => setDays(365)} className="btn-secondary">
+                  Expand to Last 365 Days
+                </button>
+              </>
+            ) : (
+              <Link to={`/w/${workspace.id}/settings?tab=connections`} className="btn-primary">
+                <PlugsConnected size={18} aria-hidden="true" />
+                Connect Channels (1-Click OAuth)
+              </Link>
+            )}
           </div>
         </section>
       )}
@@ -214,7 +461,7 @@ export function OverviewPage() {
           )}
         </div>
         <div className="studio-surface p-4">
-          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>Blended Revenue</p>
+          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>Attributed Revenue</p>
           <p className="mt-1.5 font-mono-num text-2xl font-medium">
             {formatMoney(data.totals.revenue, data.currency)}
           </p>
@@ -223,31 +470,35 @@ export function OverviewPage() {
           </p>
         </div>
         <div className="studio-surface p-4">
-          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>Blended MER</p>
-          <p className="mt-1.5 font-mono-num text-2xl font-medium">{data.totals.blendedMer}x</p>
+          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>ROAS / MER</p>
+          <p className="mt-1.5 font-mono-num text-2xl font-medium">{data.totals.roas}x</p>
           <p className="mt-1 font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
-            ROAS: {data.totals.roas}x
+            MER: {data.totals.blendedMer}x · CPA: {formatMoney(data.totals.blendedCac, data.currency)}
           </p>
         </div>
         <div className="studio-surface p-4">
-          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>Blended CPA</p>
-          <p className="mt-1.5 font-mono-num text-2xl font-medium">
-            {formatMoney(data.totals.blendedCac, data.currency)}
-          </p>
+          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>Clicks &amp; CTR</p>
+          <p className="mt-1.5 font-mono-num text-2xl font-medium">{formatNumber(data.totals.clicks)}</p>
           <p className="mt-1 font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
             CTR: {data.totals.ctr}%
           </p>
         </div>
         <div className="studio-surface col-span-2 p-4 lg:col-span-1">
-          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>Total Reach</p>
-          <p className="mt-1.5 font-mono-num text-2xl font-medium">{formatNumber(data.totals.reach)}</p>
+          <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+            {data.totals.impressions > 0 ? "Impressions & Reach" : "Web Sessions"}
+          </p>
+          <p className="mt-1.5 font-mono-num text-2xl font-medium">
+            {formatNumber(data.totals.impressions > 0 ? data.totals.impressions : data.totals.sessions)}
+          </p>
           <p className="mt-1 font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
-            {formatNumber(data.totals.impressions)} impr.
+            {data.totals.reach > 0
+              ? `${formatNumber(data.totals.reach)} reach`
+              : `${formatNumber(data.totals.sessions)} sessions`}
           </p>
         </div>
       </section>
 
-      {/* Main Chart + CPA Decomposition Sidebar */}
+      {/* Main Chart + Insights Sidebar */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <section className="studio-surface p-5 lg:col-span-8">
           <div className="flex items-center justify-between">
@@ -276,13 +527,12 @@ export function OverviewPage() {
               </ResponsiveContainer>
             ) : (
               <div className="flex h-full items-center justify-center text-sm" style={{ color: "var(--ink-secondary)" }}>
-                Sync a channel or upload a CSV to plot daily spend and revenue.
+                Sync a channel or expand the date range to plot daily performance.
               </div>
             )}
           </div>
         </section>
 
-        {/* Daily Habits: CPA Root Cause + Fatigue Watch + Boost Candidates */}
         <aside className="space-y-4 lg:col-span-4">
           <div className="studio-surface p-5">
             <h2 className="font-display text-base font-medium">CPA Root-Cause Decomposition</h2>
@@ -321,7 +571,7 @@ export function OverviewPage() {
             </div>
             {data.fatigueWatch.length === 0 ? (
               <p className="mt-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                No active creatives show 3 consecutive days of rising frequency + falling CTR.
+                No active creatives show 3 consecutive days of rising frequency and falling CTR.
               </p>
             ) : (
               <ul className="mt-3 space-y-2 text-xs">
@@ -342,7 +592,7 @@ export function OverviewPage() {
             </div>
             {data.boostCandidates.length === 0 ? (
               <p className="mt-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                Connect IG, FB, TikTok, or YouTube Organic to flag top-performing organic posts ready for paid amplification.
+                Connect IG, FB, TikTok, or YouTube Organic to flag top organic posts ready for paid amplification.
               </p>
             ) : (
               <ul className="mt-3 space-y-2 text-xs">
@@ -369,6 +619,61 @@ export function OverviewPage() {
         </aside>
       </div>
 
+      {/* Live Campaign Performance Breakdown */}
+      <section className="studio-surface overflow-hidden">
+        <div className="flex items-center justify-between border-b px-5 py-4" style={{ borderColor: "var(--border-subtle)" }}>
+          <div>
+            <h2 className="font-display text-lg font-medium">Campaign Performance</h2>
+            <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+              Live campaign breakdown for the selected portfolio and date range.
+            </p>
+          </div>
+          <span className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
+            {data.byCampaign.length} campaigns
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr style={{ backgroundColor: "var(--bg-sunken)", color: "var(--ink-secondary)" }}>
+                <th className="px-5 py-3 font-semibold">Campaign</th>
+                <th className="px-4 py-3 text-right font-semibold">Spend</th>
+                <th className="px-4 py-3 text-right font-semibold">Impr.</th>
+                <th className="px-4 py-3 text-right font-semibold">Clicks</th>
+                <th className="px-4 py-3 text-right font-semibold">CTR</th>
+                <th className="px-4 py-3 text-right font-semibold">Conv.</th>
+                <th className="px-4 py-3 text-right font-semibold">CPA</th>
+                <th className="px-5 py-3 text-right font-semibold">ROAS</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.byCampaign.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-5 py-8 text-center" style={{ color: "var(--ink-secondary)" }}>
+                    No campaign rows in this date window yet.
+                  </td>
+                </tr>
+              ) : (
+                data.byCampaign.map((row) => (
+                  <tr key={row.key} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                    <td className="max-w-xs truncate px-5 py-3 font-medium" title={row.label}>
+                      {row.label}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono-num">{formatMoney(row.metrics.spend, row.currency || data.currency)}</td>
+                    <td className="px-4 py-3 text-right font-mono-num">{formatNumber(row.metrics.impressions)}</td>
+                    <td className="px-4 py-3 text-right font-mono-num">{formatNumber(row.metrics.clicks)}</td>
+                    <td className="px-4 py-3 text-right font-mono-num">{row.metrics.ctr}%</td>
+                    <td className="px-4 py-3 text-right font-mono-num">{formatNumber(row.metrics.conversions)}</td>
+                    <td className="px-4 py-3 text-right font-mono-num">{formatMoney(row.metrics.cpa, row.currency || data.currency)}</td>
+                    <td className="px-5 py-3 text-right font-mono-num">{row.metrics.roas}x</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Cross-Channel Rollup Table */}
       <section className="studio-surface overflow-hidden">
         <div className="border-b px-5 py-4" style={{ borderColor: "var(--border-subtle)" }}>
@@ -383,7 +688,7 @@ export function OverviewPage() {
                 <th className="px-4 py-3 text-right font-semibold">Revenue</th>
                 <th className="px-4 py-3 text-right font-semibold">ROAS</th>
                 <th className="px-4 py-3 text-right font-semibold">Conv.</th>
-                <th className="px-4 py-3 text-right font-semibold">CPA</th>
+                <th className="px-4 py-3 text-right font-semibold">Sessions / Impr.</th>
                 <th className="px-5 py-3 text-right font-semibold">CTR</th>
               </tr>
             </thead>
@@ -397,12 +702,16 @@ export function OverviewPage() {
               ) : (
                 data.byChannel.map((row) => (
                   <tr key={row.key} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                    <td className="px-5 py-3 font-medium">{row.label}</td>
+                    <td className="px-5 py-3 font-medium">{CHANNEL_LABELS[row.key] || row.label}</td>
                     <td className="px-4 py-3 text-right font-mono-num">{formatMoney(row.metrics.spend, data.currency)}</td>
                     <td className="px-4 py-3 text-right font-mono-num">{formatMoney(row.metrics.revenue, data.currency)}</td>
                     <td className="px-4 py-3 text-right font-mono-num">{row.metrics.roas}x</td>
                     <td className="px-4 py-3 text-right font-mono-num">{formatNumber(row.metrics.conversions)}</td>
-                    <td className="px-4 py-3 text-right font-mono-num">{formatMoney(row.metrics.cpa, data.currency)}</td>
+                    <td className="px-4 py-3 text-right font-mono-num">
+                      {row.metrics.sessions > 0
+                        ? `${formatNumber(row.metrics.sessions)} sess`
+                        : formatNumber(row.metrics.impressions)}
+                    </td>
                     <td className="px-5 py-3 text-right font-mono-num">{row.metrics.ctr}%</td>
                   </tr>
                 ))
@@ -411,6 +720,25 @@ export function OverviewPage() {
           </table>
         </div>
       </section>
+
+      {/* Prompt-to-Dashboard quick bar */}
+      <form onSubmit={handleQuickDashboard} className="studio-surface flex flex-col gap-2 p-3 sm:flex-row">
+        <label htmlFor="quick-dash-prompt" className="sr-only">
+          Build a dynamic dashboard from a question
+        </label>
+        <input
+          id="quick-dash-prompt"
+          type="text"
+          placeholder="Build a saved custom view, e.g. 'Give me an overview of all SCM Meta campaigns in 2026'"
+          className="studio-input flex-1"
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+        />
+        <button type="submit" disabled={buildingDash} className="btn-teal shrink-0">
+          <ChartLineUp size={18} aria-hidden="true" />
+          {buildingDash ? "Building..." : "Save Custom View"}
+        </button>
+      </form>
     </div>
   );
 }

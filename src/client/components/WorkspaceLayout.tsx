@@ -292,6 +292,7 @@ export function WorkspaceLayout({
               <option value={14}>Last 14 days</option>
               <option value={30}>Last 30 days</option>
               <option value={90}>Last 90 days</option>
+              <option value={365}>Last 365 days (YTD)</option>
             </select>
 
             <button
