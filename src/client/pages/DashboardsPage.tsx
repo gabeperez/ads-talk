@@ -108,13 +108,19 @@ export function DashboardsPage() {
   }, [workspace.id, days, selectedId, selectedAccounts]);
 
   const handleSyncAll = async () => {
+    const accounts = slice?.accounts || [];
+    if (accounts.length === 0) return;
     setSyncing(true);
     try {
-      await apiFetch(`/api/w/${workspace.id}/sync-all`, {
-        method: "POST",
-        body: JSON.stringify({ days: 365 }),
-      });
-      await loadAll();
+      const ordered = [...accounts].sort((a, b) => (a.channel.endsWith("_ads") ? 0 : 1) - (b.channel.endsWith("_ads") ? 0 : 1));
+      for (let i = 0; i < ordered.length; i += 4) {
+        const batch = ordered.slice(i, i + 4);
+        await apiFetch(`/api/w/${workspace.id}/sync-all`, {
+          method: "POST",
+          body: JSON.stringify({ days: 365, connectionIds: batch.map((b) => b.connectionId) }),
+        });
+        await loadAll();
+      }
     } finally {
       setSyncing(false);
     }

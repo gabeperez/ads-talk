@@ -118,6 +118,8 @@ export function OverviewPage() {
   const [data, setData] = useState<OverviewData | null>(null);
   const [explain, setExplain] = useState<ExplainData | null>(null);
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
+  const [portfolioTab, setPortfolioTab] = useState<"all" | "paid" | "web" | "social">("all");
+  const [portfolioSearch, setPortfolioSearch] = useState("");
   const [prompt, setPrompt] = useState("");
   const [buildingDash, setBuildingDash] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -143,36 +145,60 @@ export function OverviewPage() {
   );
 
   const runSyncAll = useCallback(
-    async (silent = false) => {
+    async (accountsOverride?: PortfolioAccountSummary[]) => {
+      const targetAccounts = accountsOverride ?? data?.accounts ?? [];
+      if (targetAccounts.length === 0) return;
       setSyncing(true);
-      if (!silent) setSyncNotice("Pulling live metrics and campaigns from your connected accounts...");
+      // Prioritize paid ad accounts first so campaign & spend metrics land in ~2 seconds
+      const priority = (ch: string) =>
+        ch.endsWith("_ads") ? 0 : ch === "ga4" ? 1 : 2;
+      const ordered = [...targetAccounts].sort((a, b) => priority(a.channel) - priority(b.channel));
+      const batchSize = 4;
+      let totalRows = 0;
+      let syncedCount = 0;
+      const errors: string[] = [];
+
       try {
-        const res = await apiFetch<{
-          ok: boolean;
-          totalRows: number;
-          results: Array<{ accountName: string; channel: string; rowsUpserted: number; error?: string }>;
-        }>(`/api/w/${workspace.id}/sync-all`, {
-          method: "POST",
-          body: JSON.stringify({ days: 365 }),
-        });
-        const errs = res.results.filter((r) => r.error);
-        if (errs.length > 0) {
+        for (let i = 0; i < ordered.length; i += batchSize) {
+          const batch = ordered.slice(i, i + batchSize);
           setSyncNotice(
-            `Synced ${res.totalRows} rows across ${res.results.length - errs.length} accounts (${errs.map((e) => `${e.accountName}: ${e.error}`).join("; ")}).`,
+            `Syncing live data (${Math.min(i + batch.length, ordered.length)} / ${ordered.length} accounts: ${batch.map((b) => b.accountName).join(", ")})...`,
+          );
+          const res = await apiFetch<{
+            ok: boolean;
+            totalRows: number;
+            results: Array<{ accountName: string; channel: string; rowsUpserted: number; error?: string }>;
+          }>(`/api/w/${workspace.id}/sync-all`, {
+            method: "POST",
+            body: JSON.stringify({
+              days: 365,
+              connectionIds: batch.map((b) => b.connectionId),
+            }),
+          });
+          totalRows += res.totalRows;
+          for (const r of res.results) {
+            if (r.error) errors.push(`${r.accountName}: ${r.error}`);
+            else syncedCount++;
+          }
+          // Refresh live dashboard progressively after each batch (so Meta Ads appear immediately!)
+          await loadOverview(selectedAccounts);
+        }
+        if (errors.length > 0) {
+          setSyncNotice(
+            `Synced ${totalRows} live rows across ${syncedCount} accounts (${errors.length} skipped: ${errors.slice(0, 2).join("; ")}).`,
           );
         } else {
           setSyncNotice(
-            `Synced ${res.totalRows} live metric rows across ${res.results.length} connected accounts (last 365 days).`,
+            `Synced ${totalRows} live metric rows across all ${syncedCount} connected portfolios (last 365 days).`,
           );
         }
-        await loadOverview(selectedAccounts);
       } catch (err) {
         setSyncNotice(err instanceof ApiError ? err.message : "Sync failed");
       } finally {
         setSyncing(false);
       }
     },
-    [workspace.id, loadOverview, selectedAccounts],
+    [workspace.id, data?.accounts, loadOverview, selectedAccounts],
   );
 
   useEffect(() => {
@@ -181,11 +207,10 @@ export function OverviewPage() {
     loadOverview(selectedAccounts)
       .then((ov) => {
         if (!active) return;
-        // Auto-sync once per workspace if any connected account has never been synced yet
         const hasUnsynced = ov.accounts.some((a) => !a.lastSyncedAt && a.status !== "error");
         if (hasUnsynced && autoSyncedRef.current !== workspace.id) {
           autoSyncedRef.current = workspace.id;
-          void runSyncAll(false);
+          void runSyncAll(ov.accounts);
         }
       })
       .catch((err) => {
@@ -280,7 +305,7 @@ export function OverviewPage() {
             <button
               type="button"
               disabled={syncing}
-              onClick={() => void runSyncAll(false)}
+              onClick={() => void runSyncAll()}
               className="btn-teal min-h-[42px]"
             >
               <ArrowClockwise size={17} className={syncing ? "animate-spin" : ""} aria-hidden="true" />
@@ -317,13 +342,64 @@ export function OverviewPage() {
       )}
 
       {/* Interactive Portfolio / Account Picker Bar */}
-      {data.accounts.length > 0 && (
+      {data.accounts.length > 0 && (() => {
+        const isPaid = (ch: string) => ch.endsWith("_ads");
+        const isWeb = (ch: string) => ch === "ga4";
+        const isSocial = (ch: string) => ch.endsWith("_organic");
+        const paidCount = data.accounts.filter((a) => isPaid(a.channel)).length;
+        const webCount = data.accounts.filter((a) => isWeb(a.channel)).length;
+        const socialCount = data.accounts.filter((a) => isSocial(a.channel)).length;
+        const q = portfolioSearch.trim().toLowerCase();
+        const visibleAccounts = [...data.accounts]
+          .filter((a) => {
+            if (portfolioTab === "paid" && !isPaid(a.channel)) return false;
+            if (portfolioTab === "web" && !isWeb(a.channel)) return false;
+            if (portfolioTab === "social" && !isSocial(a.channel)) return false;
+            if (q && !a.accountName.toLowerCase().includes(q) && !a.accountId.toLowerCase().includes(q)) return false;
+            return true;
+          })
+          .sort((a, b) => {
+            const scoreA = (a.metrics.spend > 0 ? 1e9 + a.metrics.spend : 0) + (isPaid(a.channel) ? 1e7 : 0) + a.metrics.sessions * 10 + a.metrics.impressions;
+            const scoreB = (b.metrics.spend > 0 ? 1e9 + b.metrics.spend : 0) + (isPaid(b.channel) ? 1e7 : 0) + b.metrics.sessions * 10 + b.metrics.impressions;
+            return scoreB - scoreA;
+          });
+        return (
         <section aria-label="Filter by connected portfolio" className="studio-surface p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--ink-secondary)" }}>
-              Connected Portfolios &amp; Accounts (click to filter)
-            </p>
-            <div className="flex items-center gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ["all", `All (${data.accounts.length})`],
+                  ["paid", `Ad Accounts (${paidCount})`],
+                  ["web", `GA4 (${webCount})`],
+                  ["social", `Social (${socialCount})`],
+                ] as const
+              ).map(([tab, label]) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setPortfolioTab(tab)}
+                  className="rounded-md px-2.5 py-1 text-xs font-semibold transition-colors"
+                  style={{
+                    backgroundColor: portfolioTab === tab ? "var(--brand-teal-tint)" : "transparent",
+                    color: portfolioTab === tab ? "var(--brand-teal)" : "var(--ink-secondary)",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {data.accounts.length > 6 && (
+                <input
+                  type="search"
+                  value={portfolioSearch}
+                  onChange={(e) => setPortfolioSearch(e.target.value)}
+                  placeholder="Filter portfolios..."
+                  aria-label="Filter connected portfolios"
+                  className="studio-input h-8 w-44 py-1 text-xs"
+                />
+              )}
               {selectedAccounts.length > 0 && (
                 <button
                   type="button"
@@ -331,7 +407,7 @@ export function OverviewPage() {
                   className="font-semibold underline"
                   style={{ color: "var(--brand-teal)" }}
                 >
-                  Clear filter ({selectedAccounts.length} selected)
+                  Clear ({selectedAccounts.length})
                 </button>
               )}
               <Link
@@ -344,7 +420,7 @@ export function OverviewPage() {
             </div>
           </div>
 
-          <div className="mt-3 flex flex-wrap gap-2">
+          <div className="mt-3 flex max-h-44 flex-wrap gap-2 overflow-y-auto pr-1">
             <button
               type="button"
               onClick={() => setSelectedAccounts([])}
@@ -361,7 +437,7 @@ export function OverviewPage() {
               </span>
             </button>
 
-            {data.accounts.map((acc) => {
+            {visibleAccounts.map((acc) => {
               const active = selectedAccounts.includes(acc.accountId);
               const stat =
                 acc.metrics.spend > 0
@@ -404,7 +480,8 @@ export function OverviewPage() {
             })}
           </div>
         </section>
-      )}
+        );
+      })()}
 
       {/* Honest Empty State when workspace has no connections or no synced data yet */}
       {!hasData && (
@@ -427,7 +504,7 @@ export function OverviewPage() {
                 <button
                   type="button"
                   disabled={syncing}
-                  onClick={() => void runSyncAll(false)}
+                  onClick={() => void runSyncAll()}
                   className="btn-primary"
                 >
                   <ArrowClockwise size={18} className={syncing ? "animate-spin" : ""} aria-hidden="true" />
