@@ -362,7 +362,7 @@ export function OverviewPage() {
         onClose={() => setOpenCampaign(null)}
         onOpenCreative={setOpenCreative}
       />
-      <CreativeModal creative={openCreative} currency={currency} onClose={() => setOpenCreative(null)} />
+      <CreativeModal workspaceId={workspace.id} creative={openCreative} currency={currency} onClose={() => setOpenCreative(null)} />
     </div>
   );
 }

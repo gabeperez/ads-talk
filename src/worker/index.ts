@@ -35,6 +35,7 @@ import {
   querySemanticMetrics,
 } from "../core/semantic.ts";
 import { ensureD1Schema } from "../core/schema-bootstrap.ts";
+import { resolveCreativeMedia } from "../connectors/creative-media.ts";
 import type { ChannelId, EnvBindings, WorkspaceLabel, WorkspaceRole } from "../core/types.ts";
 import { AccessDeniedError, NotFoundError, WorkspaceDB } from "../core/workspace-db.ts";
 import {
@@ -1499,6 +1500,19 @@ app.post("/api/w/:wsId/creatives/upload", async (c) => {
 });
 
 // Private R2 media proxy strictly verifying workspace ownership + supporting HTTP Range video streaming.
+// Playable media for one creative, fetched from the platform on demand (temporary links).
+app.get("/api/w/:wsId/creatives/:creativeId/media", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  const media = await resolveCreativeMedia({
+    wdb,
+    vault: getVault(c.env),
+    env: c.env,
+    creativeId: c.req.param("creativeId"),
+  });
+  c.header("Cache-Control", "private, max-age=300");
+  return c.json(media);
+});
+
 app.get("/api/w/:wsId/media/:key{.*}", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   const key = decodeURIComponent(c.req.param("key"));

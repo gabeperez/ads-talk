@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import type { CreativeRow } from "../../../core/report-types.ts";
 import { channelLabel, deltaPct, deltaTone, formatDelta, money, num, toneColor } from "./format.ts";
 import { fmtMetric, METRICS } from "./metrics.ts";
+import { MediaStage } from "./MediaStage.tsx";
 import { ChannelChip, EmptyNote, Modal, Section, SegTabs, Sparkline, StatTile } from "./ui.tsx";
 
 type CreativeSort = "spend" | "clicks" | "ctr" | "conversions" | "cpa" | "engagement";
@@ -157,22 +158,24 @@ export function CreativeBoard({
 }
 
 export function CreativeModal({
+  workspaceId,
   creative,
   currency,
   onClose,
 }: {
+  workspaceId: string;
   creative: CreativeRow | null;
   currency: string;
   onClose: () => void;
 }) {
   const c = creative;
   return (
-    <Modal open={Boolean(c)} title={c?.title ?? "Creative"} onClose={onClose}>
+    <Modal open={Boolean(c)} title={c?.title ?? "Creative"} onClose={onClose} wide>
       {c && (
-        <div className="space-y-4">
-          <div className="flex flex-col gap-4 sm:flex-row">
-            <Thumb c={c} size={180} />
-            <div className="min-w-0 space-y-2 text-sm">
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+          <MediaStage workspaceId={workspaceId} creative={c} />
+          <div className="min-w-0 space-y-4">
+            <div className="space-y-2 text-sm">
               <div className="flex flex-wrap gap-1.5">
                 <ChannelChip label={channelLabel(c.channel)} />
                 <ChannelChip label={c.sourceType === "paid" ? "Paid" : "Organic"} />
@@ -184,37 +187,43 @@ export function CreativeModal({
                   {c.campaignNames.join(", ")}
                 </p>
               )}
-              {c.caption && <p className="max-h-40 overflow-y-auto whitespace-pre-line leading-relaxed">{c.caption}</p>}
+              {c.caption && <p className="max-h-40 overflow-y-auto whitespace-pre-line break-words leading-relaxed">{c.caption}</p>}
               {c.landingUrl && (
-                <a href={c.landingUrl} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1 font-semibold underline" style={{ color: "var(--brand-teal)" }}>
+                <a
+                  href={c.landingUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="inline-flex min-h-[44px] items-center gap-1 font-semibold underline"
+                  style={{ color: "var(--brand-teal)" }}
+                >
                   Open destination <ArrowSquareOut size={14} aria-hidden="true" />
                 </a>
               )}
             </div>
-          </div>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            {(["spend", "impressions", "clicks", "ctr", "landingPageViews", "conversions", "cpa", "frequency"] as const).map((k) => {
-              const def = METRICS[k]!;
-              const d = c.previous ? deltaPct(c.metrics[k], c.previous[k]) : null;
-              return (
-                <StatTile
-                  key={k}
-                  label={def.label}
-                  tip={def.tip}
-                  value={fmtMetric(def, c.metrics, currency)}
-                  sub={d !== null ? <span style={{ color: toneColor(deltaTone(d, def.higherIsBetter)) }}>{formatDelta(d)} vs before</span> : undefined}
-                />
-              );
-            })}
-          </div>
-          {c.spark.length > 1 && (
-            <div>
-              <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                Daily clicks across the range
-              </p>
-              <Sparkline values={c.spark} width={520} height={60} label="Daily clicks" />
+            <div className="grid grid-cols-2 gap-2">
+              {(["spend", "impressions", "clicks", "ctr", "landingPageViews", "conversions", "cpa", "frequency"] as const).map((k) => {
+                const def = METRICS[k]!;
+                const d = c.previous ? deltaPct(c.metrics[k], c.previous[k]) : null;
+                return (
+                  <StatTile
+                    key={k}
+                    label={def.label}
+                    tip={def.tip}
+                    value={fmtMetric(def, c.metrics, currency)}
+                    sub={d !== null ? <span style={{ color: toneColor(deltaTone(d, def.higherIsBetter)) }}>{formatDelta(d)} vs before</span> : undefined}
+                  />
+                );
+              })}
             </div>
-          )}
+            {c.spark.length > 1 && (
+              <div className="min-w-0">
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Daily clicks across the range
+                </p>
+                <Sparkline values={c.spark} width={420} height={60} label="Daily clicks" />
+              </div>
+            )}
+          </div>
         </div>
       )}
     </Modal>
