@@ -258,7 +258,7 @@ export async function querySemanticMetrics(wdb: WorkspaceDB, input: MetricQueryI
   return {
     workspaceId: wdb.workspaceId,
     currency: ws.currency,
-    attributionWindow: parsed.attributionWindow ?? "7d_click_1d_view",
+    attributionWindow: parsed.attributionWindow ?? "platform default",
     dateRange: { startDate: parsed.startDate, endDate: parsed.endDate },
     groupBy: parsed.groupBy,
     semanticQuery: {

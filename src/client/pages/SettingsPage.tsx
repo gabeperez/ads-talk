@@ -27,6 +27,39 @@ interface ConnectionItem {
   account_name: string;
   last_synced_at: string | null;
   last_error: string | null;
+  liveSync: boolean;
+  latestSync: {
+    status: "queued" | "running" | "succeeded" | "failed";
+    error: string | null;
+    created_at: string;
+    finished_at: string | null;
+  } | null;
+}
+
+// Which platform sign-in reconnects a given channel.
+const CHANNEL_PROVIDER: Record<string, "meta" | "google" | "tiktok" | "linkedin"> = {
+  meta_ads: "meta",
+  instagram_organic: "meta",
+  facebook_organic: "meta",
+  ga4: "google",
+  google_ads: "google",
+  youtube_organic: "google",
+  tiktok_ads: "tiktok",
+  linkedin_ads: "linkedin",
+  linkedin_organic: "linkedin",
+};
+
+function connectionStatusLabel(conn: ConnectionItem): { text: string; tone: string } {
+  if (!conn.liveSync) return { text: "CSV and email only", tone: "var(--ink-secondary)" };
+  if (conn.latestSync?.status === "queued" || conn.latestSync?.status === "running") {
+    return { text: "Syncing", tone: "var(--brand-teal)" };
+  }
+  if (conn.status === "needs_reauth") return { text: "Reconnect needed", tone: "var(--status-danger)" };
+  if (conn.status === "error" || conn.latestSync?.status === "failed") {
+    return { text: "Last sync failed", tone: "var(--status-danger)" };
+  }
+  if (!conn.last_synced_at) return { text: "Waiting for first sync", tone: "var(--ink-secondary)" };
+  return { text: "Live", tone: "var(--brand-teal)" };
 }
 
 interface MemberItem {
@@ -46,7 +79,7 @@ interface PendingInviteItem {
 }
 
 interface OAuthProviderStatus {
-  id: "meta" | "google" | "tiktok" | "linkedin" | "x";
+  id: "meta" | "google" | "tiktok" | "linkedin";
   label: string;
   channels: string[];
   channelSummary: string;
@@ -169,6 +202,16 @@ export function SettingsPage() {
   useEffect(() => {
     void loadAll();
   }, [workspace.id]);
+
+  // While any sync is queued or running, refresh the list so status updates on its own.
+  const syncInFlight = connections.some(
+    (c) => c.latestSync?.status === "queued" || c.latestSync?.status === "running",
+  );
+  useEffect(() => {
+    if (!syncInFlight) return;
+    const timer = window.setInterval(() => void loadAll(), 5000);
+    return () => window.clearInterval(timer);
+  }, [syncInFlight, workspace.id]);
 
   // Handle OAuth callback query params (?oauth_pick=... or ?oauth_error=...)
   useEffect(() => {
@@ -331,11 +374,11 @@ export function SettingsPage() {
               <div>
                 <h2 className="font-display text-lg font-medium">One-Click Platform Sign-In</h2>
                 <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                  Sign in directly with Meta, Google, TikTok, LinkedIn, or X and pick your ad accounts, pages, and analytics properties automatically. No manual tokens or IDs needed.
+                  Sign in with Meta, Google, TikTok, or LinkedIn and pick the ad accounts, pages, and analytics properties to sync. X, TikTok organic, and LinkedIn Pages come in through CSV or the email drop for now.
                 </p>
               </div>
             </div>
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {oauthProviders.map((prov) => (
                 <div
                   key={prov.id}
@@ -402,7 +445,7 @@ export function SettingsPage() {
               <h2 className="font-display text-lg font-medium">Manual Token / System User (Advanced)</h2>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="conn-channel" className="mb-1 block text-xs font-semibold">Channel (13 Supported)</label>
+                  <label htmlFor="conn-channel" className="mb-1 block text-xs font-semibold">Channel</label>
                   <select id="conn-channel" className="studio-input text-sm" value={connChannel} onChange={(e) => setConnChannel(e.target.value)}>
                     {catalog.map((c) => (
                       <option key={c.id} value={c.id}>{c.name}</option>
@@ -414,7 +457,6 @@ export function SettingsPage() {
                   <select id="conn-mode" className="studio-input text-sm" value={connAuthMode} onChange={(e) => setConnAuthMode(e.target.value)}>
                     <option value="system_user">Agency System User (Day 1)</option>
                     <option value="oauth">Platform OAuth 2.0</option>
-                    <option value="mcp_pkce">Official TikTok MCP PKCE</option>
                     <option value="byo_token">BYO Developer Token</option>
                     <option value="windsor">Windsor.ai API Key</option>
                   </select>
@@ -545,29 +587,51 @@ export function SettingsPage() {
               <ul className="mt-3 space-y-2">
                 {connections.map((conn) => (
                   <li key={conn.id} className="studio-sunken flex flex-wrap items-center justify-between gap-3 p-3.5 text-sm">
-                    <div>
+                    <div className="min-w-0">
                       <p className="font-semibold">
                         {conn.account_name}{" "}
                         <span className="font-mono-num text-xs font-normal" style={{ color: "var(--ink-secondary)" }}>
-                          ({conn.channel} · {conn.account_id} · {conn.auth_mode})
+                          ({conn.channel} · {conn.account_id})
                         </span>
                       </p>
-                      <p className="font-mono-num text-xs" style={{ color: "var(--ink-secondary)" }}>
-                        Status: {conn.status} · Last sync: {conn.last_synced_at ? conn.last_synced_at.slice(0, 19) : "Never"}
+                      <p className="text-xs">
+                        <span className="font-semibold" style={{ color: connectionStatusLabel(conn).tone }}>
+                          {connectionStatusLabel(conn).text}
+                        </span>
+                        <span className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                          {" "}· Last successful sync: {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : "never"}
+                        </span>
                       </p>
+                      {(conn.last_error || conn.latestSync?.error) && conn.liveSync && (
+                        <p className="mt-1 break-words text-xs" style={{ color: "var(--status-danger)" }}>
+                          {conn.last_error || conn.latestSync?.error}
+                        </p>
+                      )}
                     </div>
                     <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void run(`Synced ${conn.account_name}`, () =>
-                            apiFetch(`/api/w/${workspace.id}/connections/${conn.id}/sync`, { method: "POST" }),
-                          )
-                        }
-                        className="btn-secondary text-xs"
-                      >
-                        <ArrowsClockwise size={14} aria-hidden="true" /> Sync Now
-                      </button>
+                      {conn.status === "needs_reauth" && CHANNEL_PROVIDER[conn.channel] && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartOAuth(CHANNEL_PROVIDER[conn.channel]!)}
+                          className="btn-teal text-xs"
+                        >
+                          <SignIn size={14} aria-hidden="true" /> Reconnect
+                        </button>
+                      )}
+                      {conn.liveSync && conn.status !== "needs_reauth" && (
+                        <button
+                          type="button"
+                          disabled={conn.latestSync?.status === "queued" || conn.latestSync?.status === "running"}
+                          onClick={() =>
+                            void run(`Sync started for ${conn.account_name}. Status updates here when it finishes.`, () =>
+                              apiFetch(`/api/w/${workspace.id}/connections/${conn.id}/sync`, { method: "POST" }),
+                            )
+                          }
+                          className="btn-secondary text-xs"
+                        >
+                          <ArrowsClockwise size={14} aria-hidden="true" /> Sync now
+                        </button>
+                      )}
                       <button
                         type="button"
                         aria-label={`Remove ${conn.account_name}`}

@@ -1,9 +1,22 @@
-import { Hono } from "hono";
+import { type Context, Hono, type Next } from "hono";
 import { z } from "zod";
 import { CONNECTOR_CATALOG, getConnectorMeta } from "../connectors/base.ts";
-import { executeApprovedPlanPaused } from "../connectors/campaign-executor.ts";
+import {
+  activatePlan,
+  approvePlan,
+  draftOnlyMessage,
+  LaunchError,
+  pauseAllLaunchedCampaigns,
+  pausePlan,
+  recoverPlanLaunch,
+  STALE_LAUNCH_MS,
+  type LaunchDeps,
+  type MetaExecutionRecord,
+} from "../connectors/campaign-executor.ts";
+import { metaAdsManagerCampaignUrl } from "../connectors/adapters/meta-graph.ts";
 import { ingestCsvPayload } from "../connectors/csv-ingester.ts";
-import { syncConnection, syncWorkspaceConnections } from "../connectors/platform-sync.ts";
+import { hasLiveSync } from "../connectors/adapters/index.ts";
+import { saveConnection } from "../connectors/connections.ts";
 import { tagCreativeAsset } from "../core/creative-tagger.ts";
 import {
   createId,
@@ -13,7 +26,7 @@ import {
   verifyPassword,
 } from "../core/crypto.ts";
 import { composeDashboardFromPrompt, DashboardSpecSchema } from "../core/dashboard-spec.ts";
-import { buildApprovalDiff, CampaignSpecSchema, evaluateGuardrails } from "../core/guardrails.ts";
+import { buildApprovalDiff, CampaignSpecSchema, evaluateGuardrails, isLaunchableChannel } from "../core/guardrails.ts";
 import {
   detectThreeDayFatigue,
   explainMetricChange,
@@ -25,26 +38,49 @@ import { ensureD1Schema } from "../core/schema-bootstrap.ts";
 import type { ChannelId, EnvBindings, WorkspaceLabel, WorkspaceRole } from "../core/types.ts";
 import { AccessDeniedError, NotFoundError, WorkspaceDB } from "../core/workspace-db.ts";
 import {
+  clearLoginFailures,
+  consumeAccountToken,
+  deleteConnectionsForPlatformUser,
+  deleteUserAccount,
+  deleteWorkspaceCompletely,
+  EMAIL_VERIFY_TTL_MS,
+  getDummyPasswordHash,
+  getLoginFailureCount,
+  issueAccountToken,
+  LOGIN_FAILURES_BEFORE_CAPTCHA,
+  parseMetaSignedRequest,
+  PASSWORD_RESET_TTL_MS,
+  recordLoginFailure,
+} from "./accounts.ts";
+import {
   buildSessionCookie,
   clearSessionCookie,
   csrfOriginCheck,
+  getSessionTokenHash,
   getSessionUser,
   getVault,
   openWorkspaceForUser,
+  parseCookie,
   requireUser,
   securityHeadersMiddleware,
   verifyTurnstile,
 } from "./auth.ts";
 import { handleInboundEmail } from "./email-handler.ts";
+import { inviteEmail, isMailerConfigured, passwordResetEmail, sendMail, verifyEmailMessage } from "./mailer.ts";
+import { rateLimitMiddleware } from "./rate-limit.ts";
 import {
   getBaseUrl,
   handleAuthorizationServerMetadata,
+  handleMcpMethodNotAllowed,
   handleMcpRpc,
   handleOAuthAuthorizeGet,
   handleOAuthAuthorizePost,
   handleOAuthRegister,
+  handleOAuthRevoke,
   handleOAuthToken,
   handleProtectedResourceMetadata,
+  listUserMcpGrants,
+  revokeUserMcpGrant,
 } from "./mcp-server.ts";
 import {
   getOAuthProvidersStatus,
@@ -53,9 +89,12 @@ import {
   handlePlatformOAuthCallback,
   handlePlatformOAuthStart,
 } from "./platform-oauth.ts";
+import { dispatchScheduledSyncs, isoDaysAgo, loadLatestSyncRuns, startConnectionSync } from "./sync-dispatch.ts";
+import { SyncWorkflow } from "./sync-workflow.ts";
+import { buildCampaignDetail, buildReport, daysInclusive } from "../core/report.ts";
 import { WorkspaceAgent } from "./workspace-agent.ts";
 
-export { WorkspaceAgent };
+export { SyncWorkflow, WorkspaceAgent };
 
 export const app = new Hono<{ Bindings: EnvBindings }>();
 
@@ -77,12 +116,60 @@ app.use("*", async (c, next) => {
 
 app.use("*", securityHeadersMiddleware);
 app.use("*", csrfOriginCheck);
+app.use("*", rateLimitMiddleware);
 app.use("*", async (c, next) => {
   if (c.env.DB) {
     await ensureD1Schema(c.env.DB);
   }
   return next();
 });
+
+// Connecting ad platforms and approving or activating spend need a confirmed email address.
+// The gate only applies once email delivery is configured, otherwise nobody could confirm.
+const requireVerifiedEmail = async (c: Context<{ Bindings: EnvBindings }>, next: Next) => {
+  if (c.req.method !== "POST" || !isMailerConfigured(c.env)) return next();
+  const user = await getSessionUser(c);
+  if (user && !user.emailVerified) {
+    return c.json(
+      {
+        error: "Confirm your email address first. Use the link we sent you, or resend it from the banner.",
+        code: "email_unverified",
+      },
+      403,
+    );
+  }
+  return next();
+};
+app.use("/api/w/:wsId/oauth/:provider/start", requireVerifiedEmail);
+app.use("/api/w/:wsId/plans/:planId/approve", requireVerifiedEmail);
+app.use("/api/w/:wsId/plans/:planId/activate", requireVerifiedEmail);
+
+// Runs work after the response when a Worker execution context exists, inline otherwise (tests).
+function runInBackground(c: Context<{ Bindings: EnvBindings }>, work: Promise<unknown>) {
+  const guarded = work.catch((err) =>
+    console.error(JSON.stringify({ level: "error", message: "background task failed", error: String(err) })),
+  );
+  try {
+    c.executionCtx.waitUntil(guarded);
+  } catch {
+    return guarded;
+  }
+  return Promise.resolve();
+}
+
+function waitUntilFor(c: Context<{ Bindings: EnvBindings }>): ((p: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return (p) => ctx.waitUntil(p);
+  } catch {
+    return undefined;
+  }
+}
+
+async function sendVerificationEmail(c: Context<{ Bindings: EnvBindings }>, userId: string, email: string) {
+  const raw = await issueAccountToken(c.env.DB, userId, "email_verify", EMAIL_VERIFY_TTL_MS);
+  return sendMail(c.env, verifyEmailMessage(email, `${getBaseUrl(c)}/api/auth/link/verify?token=${encodeURIComponent(raw)}`));
+}
 
 app.onError((err, c) => {
   if (err instanceof AccessDeniedError) {
@@ -102,12 +189,16 @@ app.onError((err, c) => {
 // 1. OAuth 2.1 Discovery & Remote MCP Server (Claude, ChatGPT, Gemini CLI)
 // ---------------------------------------------------------------------------
 app.get("/.well-known/oauth-protected-resource", handleProtectedResourceMetadata);
+app.get("/.well-known/oauth-protected-resource/mcp", handleProtectedResourceMetadata);
 app.get("/.well-known/oauth-authorization-server", handleAuthorizationServerMetadata);
 app.post("/oauth/register", handleOAuthRegister);
 app.get("/oauth/authorize", handleOAuthAuthorizeGet);
 app.post("/oauth/authorize", handleOAuthAuthorizePost);
 app.post("/oauth/token", handleOAuthToken);
+app.post("/oauth/revoke", handleOAuthRevoke);
 app.post("/mcp", handleMcpRpc);
+app.get("/mcp", handleMcpMethodNotAllowed);
+app.delete("/mcp", handleMcpMethodNotAllowed);
 
 // ---------------------------------------------------------------------------
 // 2. Public Config, Health & Legal Callbacks (Meta Data Deletion)
@@ -126,13 +217,104 @@ app.get("/api/config", (c) => {
   });
 });
 
-// Meta App Review required Data Deletion Callback
+async function readSignedRequest(c: Context<{ Bindings: EnvBindings }>): Promise<string | null> {
+  const type = c.req.header("content-type") || "";
+  try {
+    if (type.includes("application/json")) {
+      const body = (await c.req.json()) as { signed_request?: unknown };
+      return typeof body.signed_request === "string" ? body.signed_request : null;
+    }
+    const form = await c.req.parseBody();
+    return typeof form.signed_request === "string" ? form.signed_request : null;
+  } catch {
+    return null;
+  }
+}
+
+// Meta Data Deletion Callback: verifies signed_request, deletes every connection that Meta user
+// authorized (credentials included), and returns a status URL plus confirmation code.
 app.post("/api/legal/meta-data-deletion", async (c) => {
-  const confirmationCode = `del_${randomToken(12)}`;
-  const base = getBaseUrl(c);
+  if (!c.env.META_APP_SECRET) return c.json({ error: "Meta app secret is not configured" }, 503);
+  const parsed = await parseMetaSignedRequest(await readSignedRequest(c), c.env.META_APP_SECRET);
+  if (!parsed.ok) return c.json({ error: `Invalid signed_request (${parsed.reason})` }, 400);
+
+  const confirmationCode = createId().toUpperCase().slice(0, 20);
+  const requestId = createId("ddr");
+  const userHash = await sha256Hex(`meta:${parsed.payload.user_id}`);
+  await c.env.DB.prepare(
+    `INSERT INTO data_deletion_requests (id, provider, confirmation_code, platform_user_hash, status) VALUES (?, 'meta', ?, ?, 'received')`,
+  )
+    .bind(requestId, confirmationCode, userHash)
+    .run();
+
+  try {
+    const deleted = await deleteConnectionsForPlatformUser(
+      c.env.DB,
+      "meta",
+      parsed.payload.user_id,
+      "Meta data deletion request",
+    );
+    await c.env.DB.prepare(
+      `UPDATE data_deletion_requests SET status = 'completed', connections_deleted = ?, completed_at = ? WHERE id = ?`,
+    )
+      .bind(deleted, new Date().toISOString(), requestId)
+      .run();
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", message: "meta data deletion failed", requestId, error: String(err) }));
+    await c.env.DB.prepare(`UPDATE data_deletion_requests SET status = 'failed', detail = ? WHERE id = ?`)
+      .bind("Deletion hit an error and will be retried by an operator.", requestId)
+      .run();
+  }
+
   return c.json({
-    url: `${base}/data-deletion?code=${confirmationCode}`,
+    url: `${getBaseUrl(c)}/data-deletion?code=${confirmationCode}`,
     confirmation_code: confirmationCode,
+  });
+});
+
+// Meta Deauthorize Callback: the person removed the app on Facebook, so the stored tokens are
+// dead. Remove those connections and their credentials.
+app.post("/api/legal/meta-deauthorize", async (c) => {
+  if (!c.env.META_APP_SECRET) return c.json({ error: "Meta app secret is not configured" }, 503);
+  const parsed = await parseMetaSignedRequest(await readSignedRequest(c), c.env.META_APP_SECRET);
+  if (!parsed.ok) return c.json({ error: `Invalid signed_request (${parsed.reason})` }, 400);
+  const removed = await deleteConnectionsForPlatformUser(
+    c.env.DB,
+    "meta",
+    parsed.payload.user_id,
+    "the person removed Ads Talk from their Facebook settings",
+  );
+  return c.json({ ok: true, removed });
+});
+
+// Public status for the /data-deletion?code= page. Codes are random and unguessable.
+app.get("/api/legal/data-deletion/:code", async (c) => {
+  const code = c.req.param("code").trim().toUpperCase();
+  if (!/^[A-Z0-9]{8,40}$/.test(code)) return c.json({ error: "Unknown confirmation code" }, 404);
+  const row = await c.env.DB.prepare(
+    `SELECT provider, status, connections_deleted, detail, created_at, completed_at
+     FROM data_deletion_requests WHERE confirmation_code = ?`,
+  )
+    .bind(code)
+    .first<{
+      provider: string;
+      status: string;
+      connections_deleted: number;
+      detail: string | null;
+      created_at: string;
+      completed_at: string | null;
+    }>();
+  if (!row) return c.json({ error: "Unknown confirmation code" }, 404);
+  return c.json({
+    request: {
+      confirmationCode: code,
+      provider: row.provider,
+      status: row.status,
+      connectionsDeleted: row.connections_deleted,
+      detail: row.detail,
+      requestedAt: row.created_at,
+      completedAt: row.completed_at,
+    },
   });
 });
 
@@ -215,11 +397,17 @@ app.post("/api/auth/signup", async (c) => {
     .bind(createId("ses"), tokenHash, userId, expiresAt)
     .run();
 
+  const verificationEmailQueued = isMailerConfigured(c.env);
+  if (verificationEmailQueued) {
+    await runInBackground(c, sendVerificationEmail(c, userId, email));
+  }
+
   c.header("Set-Cookie", buildSessionCookie(rawSession, c.req.url.startsWith("https://")));
   return c.json(
     {
-      user: { id: userId, email, displayName: body.displayName.trim() },
+      user: { id: userId, email, displayName: body.displayName.trim(), emailVerified: false },
       defaultWorkspaceId,
+      verificationEmailQueued,
     },
     201,
   );
@@ -229,18 +417,47 @@ app.post("/api/auth/login", async (c) => {
   const body = z
     .object({
       email: z.string().email(),
-      password: z.string().min(1),
+      password: z.string().min(1).max(256),
+      turnstileToken: z.string().optional(),
     })
     .parse(await c.req.json());
 
   const email = body.email.trim().toLowerCase();
-  const user = await c.env.DB.prepare(`SELECT id, email, password_hash, display_name FROM users WHERE email = ?`)
-    .bind(email)
-    .first<{ id: string; email: string; password_hash: string; display_name: string }>();
+  const captchaEnabled = Boolean(c.env.TURNSTILE_SECRET_KEY);
 
-  if (!user || !(await verifyPassword(body.password, user.password_hash))) {
-    return c.json({ error: "Invalid email or password" }, 401);
+  // After repeated failures for this email, require a Turnstile check before trying the password.
+  const failures = captchaEnabled ? await getLoginFailureCount(c.env.DB, email) : 0;
+  if (failures >= LOGIN_FAILURES_BEFORE_CAPTCHA) {
+    const human = body.turnstileToken
+      ? await verifyTurnstile(c.env, body.turnstileToken, c.req.header("cf-connecting-ip"))
+      : false;
+    if (!human) {
+      return c.json({ error: "Complete the human check to keep signing in.", captchaRequired: true }, 401);
+    }
   }
+
+  const user = await c.env.DB.prepare(
+    `SELECT id, email, password_hash, display_name, email_verified_at FROM users WHERE email = ? AND deleted_at IS NULL`,
+  )
+    .bind(email)
+    .first<{ id: string; email: string; password_hash: string; display_name: string; email_verified_at: string | null }>();
+
+  // Always run PBKDF2 so response time does not reveal whether the account exists.
+  const passwordOk = user
+    ? await verifyPassword(body.password, user.password_hash)
+    : (await verifyPassword(body.password, await getDummyPasswordHash()), false);
+
+  if (!user || !passwordOk) {
+    if (captchaEnabled) await recordLoginFailure(c.env.DB, email);
+    return c.json(
+      {
+        error: "Invalid email or password",
+        captchaRequired: captchaEnabled && failures + 1 >= LOGIN_FAILURES_BEFORE_CAPTCHA,
+      },
+      401,
+    );
+  }
+  if (captchaEnabled && failures > 0) await clearLoginFailures(c.env.DB, email);
 
   const rawSession = randomToken(32);
   const tokenHash = await sha256Hex(rawSession);
@@ -251,7 +468,12 @@ app.post("/api/auth/login", async (c) => {
 
   c.header("Set-Cookie", buildSessionCookie(rawSession, c.req.url.startsWith("https://")));
   return c.json({
-    user: { id: user.id, email: user.email, displayName: user.display_name },
+    user: {
+      id: user.id,
+      email: user.email,
+      displayName: user.display_name,
+      emailVerified: Boolean(user.email_verified_at),
+    },
   });
 });
 
@@ -271,7 +493,158 @@ app.get("/api/auth/me", async (c) => {
   if (!user) return c.json({ user: null, workspaces: [] });
 
   const workspaces = await listUserWorkspaces(c.env.DB, user.id);
-  return c.json({ user, workspaces });
+  return c.json({ user, workspaces, emailDelivery: isMailerConfigured(c.env) });
+});
+
+// ---------------------------------------------------------------------------
+// 3b. Password reset, email verification, password change & account deletion
+// ---------------------------------------------------------------------------
+const NewPasswordSchema = z.string().min(8).max(128);
+const INVALID_RESET = "This reset link is invalid, already used, or expired. Request a new one.";
+
+// Always 200 with the same body so the response never reveals whether an account exists.
+app.post("/api/auth/password/forgot", async (c) => {
+  const body = z.object({ email: z.string().email().max(200) }).parse(await c.req.json());
+  const email = body.email.trim().toLowerCase();
+  const resetBase = getBaseUrl(c);
+  await runInBackground(
+    c,
+    (async () => {
+      const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL`)
+        .bind(email)
+        .first<{ id: string }>();
+      if (!user) return;
+      const raw = await issueAccountToken(c.env.DB, user.id, "password_reset", PASSWORD_RESET_TTL_MS);
+      await sendMail(c.env, passwordResetEmail(email, `${resetBase}/api/auth/link/reset?token=${encodeURIComponent(raw)}`));
+    })(),
+  );
+  return c.json({
+    ok: true,
+    message: "If an account exists for that email, a reset link is on its way. It expires in 30 minutes.",
+  });
+});
+
+// Email links land here first. The token moves into a short-lived HttpOnly cookie and the browser
+// is sent to a clean SPA URL, so the token never reaches page-view pixels, history, or Referer.
+// Nothing is consumed on GET, so mail scanners that prefetch links cannot burn the token.
+const LINK_COOKIE = "adstalk_link";
+
+function buildLinkCookie(value: string, secure: boolean, maxAgeSec: number): string {
+  const attrs = [`${LINK_COOKIE}=${encodeURIComponent(value)}`, "Path=/api/auth", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSec}`];
+  if (secure) attrs.push("Secure");
+  return attrs.join("; ");
+}
+
+function readLinkToken(c: Context<{ Bindings: EnvBindings }>, purpose: "reset" | "verify"): string | null {
+  const value = parseCookie(c.req.header("cookie"), LINK_COOKIE);
+  if (!value || !value.startsWith(`${purpose}:`)) return null;
+  return value.slice(purpose.length + 1);
+}
+
+app.get("/api/auth/link/:purpose", (c) => {
+  const purpose = c.req.param("purpose");
+  const token = c.req.query("token") || "";
+  const secure = c.req.url.startsWith("https://");
+  const target = purpose === "reset" ? "/reset-password" : purpose === "verify" ? "/verify-email" : null;
+  if (!target || token.length < 10 || token.length > 200) return c.redirect("/login", 302);
+  c.header("Set-Cookie", buildLinkCookie(`${purpose}:${token}`, secure, 60 * 60));
+  c.header("Referrer-Policy", "no-referrer");
+  return c.redirect(`${target}?link=1`, 302);
+});
+
+app.post("/api/auth/password/reset", async (c) => {
+  const body = z
+    .object({ token: z.string().min(10).max(200).optional(), password: NewPasswordSchema })
+    .parse(await c.req.json());
+  const token = body.token || readLinkToken(c, "reset");
+  if (!token) return c.json({ error: INVALID_RESET }, 400);
+  const userId = await consumeAccountToken(c.env.DB, token, "password_reset");
+  if (!userId) return c.json({ error: INVALID_RESET }, 400);
+
+  const user = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ? AND deleted_at IS NULL`)
+    .bind(userId)
+    .first<{ email: string }>();
+  if (!user) return c.json({ error: INVALID_RESET }, 400);
+
+  const passwordHash = await hashPassword(body.password);
+  const now = new Date().toISOString();
+  // Receiving the reset email proves control of the inbox, so it also confirms the address.
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?`,
+    ).bind(passwordHash, now, userId),
+    c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
+    c.env.DB.prepare(`DELETE FROM account_tokens WHERE user_id = ? AND purpose = 'password_reset'`).bind(userId),
+  ]);
+  await clearLoginFailures(c.env.DB, user.email);
+  const secure = c.req.url.startsWith("https://");
+  c.header("Set-Cookie", clearSessionCookie(secure));
+  c.header("Set-Cookie", buildLinkCookie("", secure, 0), { append: true });
+  return c.json({ ok: true });
+});
+
+app.post("/api/auth/password/change", async (c) => {
+  const user = await requireUser(c);
+  const body = z
+    .object({ currentPassword: z.string().min(1).max(256), newPassword: NewPasswordSchema })
+    .parse(await c.req.json());
+  const row = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(body.currentPassword, row.password_hash))) {
+    return c.json({ error: "Current password is incorrect" }, 400);
+  }
+  const currentSession = await getSessionTokenHash(c);
+  const newHash = await hashPassword(body.newPassword);
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).bind(newHash, user.id),
+    // Sign out every other device and keep the session making this request.
+    c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`).bind(user.id, currentSession ?? ""),
+  ]);
+  return c.json({ ok: true });
+});
+
+app.post("/api/auth/verify-email", async (c) => {
+  const body = z
+    .object({ token: z.string().min(10).max(200).optional() })
+    .parse(await c.req.json().catch(() => ({})));
+  const token = body.token || readLinkToken(c, "verify");
+  const invalid = "This confirmation link is invalid, already used, or expired.";
+  if (!token) return c.json({ error: invalid }, 400);
+  const userId = await consumeAccountToken(c.env.DB, token, "email_verify");
+  if (!userId) return c.json({ error: invalid }, 400);
+  await c.env.DB.prepare(
+    `UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ? AND deleted_at IS NULL`,
+  )
+    .bind(new Date().toISOString(), userId)
+    .run();
+  c.header("Set-Cookie", buildLinkCookie("", c.req.url.startsWith("https://"), 0));
+  return c.json({ ok: true });
+});
+
+app.post("/api/auth/verify-email/resend", async (c) => {
+  const user = await requireUser(c);
+  if (user.emailVerified) return c.json({ ok: true, alreadyVerified: true });
+  const result = await sendVerificationEmail(c, user.id, user.email);
+  if (!result.sent) {
+    return c.json({ error: "Email delivery is not available right now. Try again later." }, 503);
+  }
+  return c.json({ ok: true, sent: true });
+});
+
+// Deletes the signed-in account after re-checking the password.
+app.post("/api/account/delete", async (c) => {
+  const user = await requireUser(c);
+  const body = z.object({ password: z.string().min(1).max(256) }).parse(await c.req.json());
+  const row = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(body.password, row.password_hash))) {
+    return c.json({ error: "Password is incorrect" }, 400);
+  }
+  const summary = await deleteUserAccount(c.env, user.id, waitUntilFor(c));
+  c.header("Set-Cookie", clearSessionCookie(c.req.url.startsWith("https://")));
+  return c.json({ ok: true, deletedWorkspaces: summary.deletedWorkspaceIds.length });
 });
 
 // ---------------------------------------------------------------------------
@@ -403,6 +776,27 @@ app.patch("/api/w/:wsId", async (c) => {
   return c.json({ ok: true });
 });
 
+// Owner-only workspace deletion. The caller re-types the workspace name and their password.
+app.delete("/api/w/:wsId", async (c) => {
+  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("owner");
+  const body = z
+    .object({ confirmName: z.string().min(1).max(120), password: z.string().min(1).max(256) })
+    .parse(await c.req.json());
+  const ws = await wdb.getWorkspace();
+  if (body.confirmName.trim() !== ws.name.trim()) {
+    return c.json({ error: "The workspace name you typed does not match" }, 400);
+  }
+  const row = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(body.password, row.password_hash))) {
+    return c.json({ error: "Password is incorrect" }, 400);
+  }
+  await deleteWorkspaceCompletely(c.env, wdb.workspaceId, waitUntilFor(c));
+  return c.json({ ok: true });
+});
+
 app.post("/api/w/:wsId/rotate-ingest-token", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("admin");
@@ -514,7 +908,20 @@ app.post("/api/w/:wsId/invites", async (c) => {
   });
 
   const inviteUrl = `${getBaseUrl(c)}/invite/${rawInviteToken}`;
-  return c.json({ inviteId, inviteUrl, expiresAt }, 201);
+  const org = await c.env.DB.prepare(`SELECT name FROM organizations WHERE id = ?`)
+    .bind(ws.org_id)
+    .first<{ name: string }>();
+  // The link stays in the response so the inviter can copy it when mail is unavailable.
+  const mail = await sendMail(
+    c.env,
+    inviteEmail(body.email.trim().toLowerCase(), {
+      inviterName: user.displayName,
+      orgName: org?.name || ws.name,
+      role: body.role,
+      inviteUrl,
+    }),
+  );
+  return c.json({ inviteId, inviteUrl, expiresAt, emailSent: mail.sent }, 201);
 });
 
 app.get("/api/invites/:token", async (c) => {
@@ -640,7 +1047,15 @@ app.get("/api/w/:wsId/connections", async (c) => {
     `SELECT id, channel, auth_mode, status, account_id, account_name, last_synced_at, last_error, created_at
      FROM connections WHERE workspace_id = ? ORDER BY created_at DESC`,
   );
-  return c.json({ connections: rows, catalog: CONNECTOR_CATALOG });
+  const runByConn = await loadLatestSyncRuns(wdb);
+  return c.json({
+    connections: rows.map((r) => ({
+      ...r,
+      liveSync: hasLiveSync(r.channel as ChannelId),
+      latestSync: runByConn.get(r.id) ?? null,
+    })),
+    catalog: CONNECTOR_CATALOG.map((entry) => ({ ...entry, liveSync: hasLiveSync(entry.id) })),
+  });
 });
 
 app.post("/api/w/:wsId/connections", async (c) => {
@@ -685,17 +1100,14 @@ app.post("/api/w/:wsId/connections", async (c) => {
       )
     : null;
 
-  const id = createId("con");
-  await wdb.upsert("connections", {
-    id,
+  const id = await saveConnection(wdb, {
     channel: body.channel,
-    auth_mode: body.authMode,
-    status: "connected",
-    account_id: body.accountId.trim(),
-    account_name: body.accountName.trim(),
-    encrypted_read_credentials: encryptedRead,
-    encrypted_write_credentials: encryptedWrite,
-    metadata_json: JSON.stringify({ hasWriteToken: Boolean(encryptedWrite) }),
+    authMode: body.authMode,
+    accountId: body.accountId,
+    accountName: body.accountName,
+    encryptedRead,
+    encryptedWrite,
+    metadata: { hasWriteToken: Boolean(encryptedWrite) },
   });
 
   await wdb.logAudit({
@@ -725,55 +1137,108 @@ app.delete("/api/w/:wsId/connections/:connId", async (c) => {
 app.post("/api/w/:wsId/connections/:connId/sync", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("editor");
-  const body = (await c.req.json().catch(() => ({}))) as { startDate?: string; endDate?: string; days?: number };
+  const body = z
+    .object({
+      startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      days: z.number().int().min(1).max(365).optional(),
+    })
+    .parse(await c.req.json().catch(() => ({})));
   const endDate = body.endDate || new Date().toISOString().slice(0, 10);
-  const days = Math.min(365, Math.max(7, Number(body.days || 365)));
-  const startDate =
-    body.startDate || new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const startDate = body.startDate || isoDaysAgo((body.days ?? 30) - 1);
+  if (startDate > endDate) return c.json({ error: "startDate must be on or before endDate" }, 400);
+  const spanDays = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
+  if (spanDays > 400) return c.json({ error: "Sync window is limited to 400 days per run" }, 400);
 
-  const result = await syncConnection({
-    wdb,
-    storage: c.env.STORAGE,
-    vault: getVault(c.env),
-    connectionId: c.req.param("connId"),
+  const conn = await wdb.first<{ id: string; channel: ChannelId }>(
+    `SELECT id, channel FROM connections WHERE workspace_id = ? AND id = ?`,
+    c.req.param("connId"),
+  );
+  if (!conn) throw new NotFoundError("Connection not found");
+  if (!hasLiveSync(conn.channel)) {
+    return c.json(
+      { error: `${conn.channel} has no live API sync yet. Upload a CSV or forward reports to your drop address.` },
+      400,
+    );
+  }
+
+  const run = await startConnectionSync({
+    env: c.env,
+    workspaceId: wdb.workspaceId,
+    connectionId: conn.id,
+    trigger: "manual",
     startDate,
     endDate,
-    oauthRefresh: {
-      googleClientId: c.env.GOOGLE_CLIENT_ID,
-      googleClientSecret: c.env.GOOGLE_CLIENT_SECRET,
-    },
+    waitUntil: (p) => c.executionCtx.waitUntil(p),
   });
-  return c.json({ result });
+  return c.json({ syncRunId: run.syncRunId, mode: run.mode, startDate, endDate }, 202);
 });
 
+app.get("/api/w/:wsId/connections/:connId/sync-runs", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  const runs = await wdb.all(
+    `SELECT id, trigger, status, start_date, end_date, rows_upserted, error, created_at, finished_at
+     FROM sync_runs WHERE workspace_id = ? AND connection_id = ? ORDER BY created_at DESC LIMIT 20`,
+    c.req.param("connId"),
+  );
+  return c.json({ runs });
+});
+
+// Starts one durable sync per connection (all live-sync connections, or the ones listed)
+// and returns immediately. Poll GET /sync-status for progress.
 app.post("/api/w/:wsId/sync-all", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("editor");
-  const body = (await c.req.json().catch(() => ({}))) as {
-    startDate?: string;
-    endDate?: string;
-    days?: number;
-    connectionIds?: string[];
-  };
-  const endDate = body.endDate || new Date().toISOString().slice(0, 10);
-  const days = Math.min(365, Math.max(7, Number(body.days || 365)));
-  const startDate =
-    body.startDate || new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const body = z
+    .object({
+      days: z.number().int().min(1).max(365).optional(),
+      connectionIds: z.array(z.string()).max(200).optional(),
+    })
+    .parse(await c.req.json().catch(() => ({})));
+  const endDate = new Date().toISOString().slice(0, 10);
+  const startDate = isoDaysAgo((body.days ?? 365) - 1);
 
-  const results = await syncWorkspaceConnections({
-    wdb,
-    storage: c.env.STORAGE,
-    vault: getVault(c.env),
-    startDate,
-    endDate,
-    connectionIds: body.connectionIds,
-    oauthRefresh: {
-      googleClientId: c.env.GOOGLE_CLIENT_ID,
-      googleClientSecret: c.env.GOOGLE_CLIENT_SECRET,
-    },
-  });
-  const totalRows = results.reduce((sum, r) => sum + r.rowsUpserted, 0);
-  return c.json({ ok: true, startDate, endDate, totalRows, results });
+  const conns = await wdb.all<{ id: string; channel: ChannelId; status: string; has_creds: number }>(
+    `SELECT id, channel, status, encrypted_read_credentials IS NOT NULL AS has_creds
+     FROM connections WHERE workspace_id = ?`,
+  );
+  const wanted = body.connectionIds?.length ? new Set(body.connectionIds) : null;
+  const targets = conns.filter(
+    (cn) => (!wanted || wanted.has(cn.id)) && hasLiveSync(cn.channel) && cn.has_creds && cn.status !== "needs_reauth",
+  );
+  const skipped = conns
+    .filter((cn) => (!wanted || wanted.has(cn.id)) && !targets.includes(cn))
+    .map((cn) => ({
+      connectionId: cn.id,
+      reason: !hasLiveSync(cn.channel)
+        ? "CSV only"
+        : cn.status === "needs_reauth"
+          ? "Needs reconnect"
+          : "No stored credentials",
+    }));
+
+  const started: Array<{ connectionId: string; syncRunId: string; reused: boolean }> = [];
+  for (const cn of targets) {
+    const run = await startConnectionSync({
+      env: c.env,
+      workspaceId: wdb.workspaceId,
+      connectionId: cn.id,
+      trigger: body.days && body.days > 30 ? "backfill" : "manual",
+      startDate,
+      endDate,
+      waitUntil: (p) => c.executionCtx.waitUntil(p),
+    });
+    started.push({ connectionId: cn.id, syncRunId: run.syncRunId, reused: run.mode === "existing" });
+  }
+  return c.json({ startDate, endDate, started, skipped }, 202);
+});
+
+// Latest sync run per connection, for progress polling.
+app.get("/api/w/:wsId/sync-status", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  const runs = [...(await loadLatestSyncRuns(wdb)).values()];
+  const active = runs.filter((r) => r.status === "queued" || r.status === "running").length;
+  return c.json({ active, runs });
 });
 
 app.post("/api/w/:wsId/ingest/csv", async (c) => {
@@ -873,6 +1338,8 @@ app.post("/api/w/:wsId/creatives/upload", async (c) => {
       r2MediaKey: r2Key,
       r2ThumbKey: isImage ? r2Key : null,
       phash,
+      // Meta launches take JPG or PNG images uploaded here (spec creatives[].imageR2Key).
+      metaLaunchEligible: isImage && /^(jpe?g|png)$/.test(ext),
     },
     201,
   );
@@ -938,6 +1405,68 @@ function resolveDateWindow(c: { req: { query: (k: string) => string | undefined 
   return { startDate, endDate, days };
 }
 
+// ---------------------------------------------------------------------------
+// Report: everything the Overview dashboard shows for the selected accounts/campaigns.
+// ---------------------------------------------------------------------------
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const csvList = z
+  .string()
+  .optional()
+  .transform((v) =>
+    (v ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 500),
+  );
+const ReportQuerySchema = z
+  .object({
+    startDate: isoDate.optional(),
+    endDate: isoDate.optional(),
+    compare: z.enum(["previous", "none"]).default("previous"),
+    accountIds: csvList,
+    campaignIds: csvList,
+    channels: csvList,
+  })
+  .transform((q) => {
+    const endDate = q.endDate ?? new Date().toISOString().slice(0, 10);
+    const startDate = q.startDate ?? isoDaysAgo(29, new Date(`${endDate}T00:00:00Z`));
+    return { ...q, startDate, endDate };
+  })
+  .refine((q) => q.startDate <= q.endDate, { message: "startDate must be on or before endDate" })
+  .refine((q) => daysInclusive(q.startDate, q.endDate) <= 400, { message: "Date range is limited to 400 days" });
+
+function parseReportQuery(c: { req: { query: (k: string) => string | undefined } }) {
+  return ReportQuerySchema.parse({
+    startDate: c.req.query("startDate"),
+    endDate: c.req.query("endDate"),
+    compare: c.req.query("compare"),
+    accountIds: c.req.query("accountIds"),
+    campaignIds: c.req.query("campaignIds"),
+    channels: c.req.query("channels"),
+  });
+}
+
+app.get("/api/w/:wsId/report", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("viewer");
+  const q = parseReportQuery(c);
+  const report = await buildReport(wdb, q, {
+    loadLatestSyncRuns,
+    hasLiveSync: (ch) => hasLiveSync(ch as ChannelId),
+  });
+  return c.json(report);
+});
+
+app.get("/api/w/:wsId/report/campaigns/:campaignId", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("viewer");
+  const q = parseReportQuery(c);
+  const detail = await buildCampaignDetail(wdb, c.req.param("campaignId"), q);
+  if (!detail) throw new NotFoundError("Campaign not found");
+  return c.json(detail);
+});
+
 app.get("/api/w/:wsId/overview", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   const { startDate, endDate } = resolveDateWindow(c);
@@ -970,10 +1499,15 @@ app.get("/api/w/:wsId/overview", async (c) => {
   ]);
 
   const metricsByAccount = new Map(byAccount.rows.map((r) => [r.key, r]));
+  const runByConn = await loadLatestSyncRuns(wdb);
   const accounts = connections.map((conn) => {
     const agg = metricsByAccount.get(conn.account_id);
+    const run = runByConn.get(conn.id);
     return {
       connectionId: conn.id,
+      liveSync: hasLiveSync(conn.channel as ChannelId),
+      syncStatus: run?.status ?? null,
+      syncProgress: run?.progress ?? null,
       channel: conn.channel,
       accountId: conn.account_id,
       accountName: conn.account_name,
@@ -1344,6 +1878,20 @@ app.patch("/api/w/:wsId/guardrails", async (c) => {
   return c.json({ policy: await wdb.getGuardrailPolicy() });
 });
 
+function launchDeps(c: Context<{ Bindings: EnvBindings }>, wdb: WorkspaceDB): LaunchDeps {
+  return { wdb, vault: getVault(c.env, c.req.url), env: c.env, storage: c.env.STORAGE };
+}
+
+function launchErrorResponse(c: Context<{ Bindings: EnvBindings }>, err: unknown) {
+  if (err instanceof LaunchError) {
+    const status = (err.status === 409 ? 409 : err.status >= 500 ? 502 : 400) as 400 | 409 | 502;
+    return c.json({ error: err.message, details: err.details }, status);
+  }
+  throw err;
+}
+
+// Engaging pauses every campaign Ads Talk launched, on the platform, one by one. The policy flag is
+// set first so no approval or activation can start while the pauses run.
 app.post("/api/w/:wsId/kill-switch", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("admin");
@@ -1360,29 +1908,28 @@ app.post("/api/w/:wsId/kill-switch", async (c) => {
     updated_at: new Date().toISOString(),
   });
 
-  if (body.active) {
-    // Pause any active plans in the workspace immediately.
-    const activePlans = await wdb.all<{ id: string }>(
-      `SELECT id FROM campaign_plans WHERE workspace_id = ? AND status = 'active'`,
-    );
-    for (const p of activePlans) {
-      await wdb.updateById("campaign_plans", p.id, {
-        status: "approved_paused",
-        updated_at: new Date().toISOString(),
-      });
-    }
-  }
+  const results = body.active ? await pauseAllLaunchedCampaigns(launchDeps(c, wdb)) : [];
+  const failed = results.filter((r) => !r.ok);
 
   await wdb.logAudit({
     action: body.active ? "guardrails.kill_switch_engaged" : "guardrails.kill_switch_released",
     resourceType: "guardrail_policy",
     resourceId: wdb.workspaceId,
     summary: body.active
-      ? "ENGAGED Workspace Kill Switch: paused active plans and blocked all writes"
-      : "Released Workspace Kill Switch",
+      ? failed.length > 0
+        ? `ENGAGED Workspace Kill Switch: paused ${results.length - failed.length} of ${results.length} Meta campaigns. FAILED to pause: ${failed.map((f) => f.campaignId).join(", ")}`
+        : `ENGAGED Workspace Kill Switch: paused ${results.length} Meta campaigns and blocked approvals and activations`
+      : "Released Workspace Kill Switch (no campaigns were reactivated)",
+    payload: { results },
   });
 
-  return c.json({ killSwitchActive: body.active });
+  return c.json({
+    killSwitchActive: body.active,
+    ok: failed.length === 0,
+    pausedCount: results.length - failed.length,
+    results,
+    failed,
+  });
 });
 
 app.get("/api/w/:wsId/plans", async (c) => {
@@ -1399,28 +1946,50 @@ app.get("/api/w/:wsId/plans", async (c) => {
     max_7d_spend_exposure: number;
     drafted_by_client: string;
     external_campaign_id: string | null;
+    execution_json: string | null;
+    last_platform_status: string | null;
+    last_platform_error: string | null;
+    last_platform_checked_at: string | null;
     created_at: string;
+    updated_at: string;
     approved_at: string | null;
     activated_at: string | null;
   }>(`SELECT * FROM campaign_plans WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 60`);
 
+  const staleBefore = Date.now() - STALE_LAUNCH_MS;
   return c.json({
-    plans: rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      channel: r.channel,
-      accountId: r.account_id,
-      status: r.status,
-      spec: JSON.parse(r.spec_json),
-      diff: JSON.parse(r.diff_json),
-      guardrails: JSON.parse(r.guardrail_report_json),
-      max7dSpendExposure: r.max_7d_spend_exposure,
-      draftedByClient: r.drafted_by_client,
-      externalCampaignId: r.external_campaign_id,
-      createdAt: r.created_at,
-      approvedAt: r.approved_at,
-      activatedAt: r.activated_at,
-    })),
+    plans: rows.map((r) => {
+      const execution = r.execution_json ? (JSON.parse(r.execution_json) as MetaExecutionRecord) : null;
+      return {
+        id: r.id,
+        title: r.title,
+        channel: r.channel,
+        accountId: r.account_id,
+        status: r.status,
+        launchable: isLaunchableChannel(r.channel),
+        launchBlockedReason: isLaunchableChannel(r.channel) ? null : draftOnlyMessage(r.channel),
+        spec: JSON.parse(r.spec_json),
+        diff: JSON.parse(r.diff_json),
+        guardrails: JSON.parse(r.guardrail_report_json),
+        max7dSpendExposure: r.max_7d_spend_exposure,
+        draftedByClient: r.drafted_by_client,
+        externalCampaignId: r.external_campaign_id,
+        execution,
+        adsManagerUrl:
+          r.channel === "meta_ads" && r.external_campaign_id
+            ? metaAdsManagerCampaignUrl(r.account_id, r.external_campaign_id)
+            : null,
+        platformStatus: r.last_platform_status,
+        platformError: r.last_platform_error,
+        platformCheckedAt: r.last_platform_checked_at,
+        canRecover:
+          (r.status === "launching" && new Date(r.updated_at).getTime() < staleBefore) ||
+          (r.status === "launch_failed" && Boolean(r.external_campaign_id)),
+        createdAt: r.created_at,
+        approvedAt: r.approved_at,
+        activatedAt: r.activated_at,
+      };
+    }),
   });
 });
 
@@ -1428,6 +1997,9 @@ app.post("/api/w/:wsId/plans", async (c) => {
   const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("editor");
   const spec = CampaignSpecSchema.parse(await c.req.json());
+  for (const cr of spec.creatives) {
+    if (cr.imageR2Key) wdb.assertOwnsR2Key(cr.imageR2Key);
+  }
   const policy = await wdb.getGuardrailPolicy();
   const guardrails = evaluateGuardrails(spec, policy);
   const diff = buildApprovalDiff(spec);
@@ -1459,103 +2031,49 @@ app.post("/api/w/:wsId/plans", async (c) => {
   return c.json({ id, status, guardrails, diff }, 201);
 });
 
-// Step 1 of 2-step launch: Human Approval -> creates campaign in PAUSED state on the platform.
+// Step 1 of 2-step launch: human approval creates the campaign PAUSED on Meta (campaign, ad set,
+// creatives, ads). Other channels are draft only and are refused here.
 app.post("/api/w/:wsId/plans/:planId/approve", async (c) => {
   const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
-  wdb.requireRole("admin");
-  const planId = c.req.param("planId");
-
-  const plan = await wdb.first<{ id: string; status: string; spec_json: string }>(
-    `SELECT id, status, spec_json FROM campaign_plans WHERE workspace_id = ? AND id = ?`,
-    planId,
-  );
-  if (!plan) throw new NotFoundError("Campaign plan not found");
-
-  const spec = CampaignSpecSchema.parse(JSON.parse(plan.spec_json));
-  const policy = await wdb.getGuardrailPolicy();
-  const guardrails = evaluateGuardrails(spec, policy);
-  if (!guardrails.passed) {
-    return c.json({ error: "Guardrail check failed", violations: guardrails.violations }, 400);
+  try {
+    const result = await approvePlan({ deps: launchDeps(c, wdb), planId: c.req.param("planId"), userId: user.id });
+    return c.json({
+      ok: true,
+      status: result.status,
+      externalCampaignId: result.record.campaignId,
+      execution: result.record,
+      platformStatus: result.effectiveStatus,
+    });
+  } catch (err) {
+    return launchErrorResponse(c, err);
   }
-
-  const execution = await executeApprovedPlanPaused({
-    wdb,
-    vault: getVault(c.env),
-    spec,
-  });
-
-  const now = new Date().toISOString();
-  await wdb.updateById("campaign_plans", planId, {
-    status: "approved_paused",
-    approved_by_user_id: user.id,
-    approved_at: now,
-    external_campaign_id: execution.externalCampaignId,
-    updated_at: now,
-  });
-
-  await wdb.logAudit({
-    action: "campaign_plan.approved_paused",
-    resourceType: "campaign_plan",
-    resourceId: planId,
-    summary: `Approved "${spec.title}" and staged PAUSED (${execution.externalCampaignId})`,
-    payload: { compiled: execution.compiled, liveExecuted: execution.liveExecuted },
-    previousState: { status: plan.status },
-  });
-
-  return c.json({
-    ok: true,
-    status: "approved_paused",
-    externalCampaignId: execution.externalCampaignId,
-    liveExecuted: execution.liveExecuted,
-  });
 });
 
-// Step 2 of 2-step launch: Explicit second human confirmation to flip PAUSED -> ACTIVE.
+// Step 2 of 2-step launch: explicit second confirmation sets the Meta campaign ACTIVE.
 app.post("/api/w/:wsId/plans/:planId/activate", async (c) => {
   const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
-  wdb.requireRole("admin");
-  const planId = c.req.param("planId");
-  const policy = await wdb.getGuardrailPolicy();
-  if (policy.kill_switch_active) {
-    return c.json({ error: "Cannot activate while Workspace Kill Switch is active" }, 400);
+  try {
+    const result = await activatePlan({ deps: launchDeps(c, wdb), planId: c.req.param("planId"), userId: user.id });
+    return c.json({ ok: true, status: result.status, platformStatus: result.effectiveStatus });
+  } catch (err) {
+    return launchErrorResponse(c, err);
   }
-
-  const plan = await wdb.first<{ id: string; title: string; status: string; external_campaign_id: string | null }>(
-    `SELECT id, title, status, external_campaign_id FROM campaign_plans WHERE workspace_id = ? AND id = ?`,
-    planId,
-  );
-  if (!plan) throw new NotFoundError("Campaign plan not found");
-  if (plan.status !== "approved_paused") {
-    return c.json({ error: "Plan must be approved and staged PAUSED before activating" }, 400);
-  }
-
-  const now = new Date().toISOString();
-  await wdb.updateById("campaign_plans", planId, {
-    status: "active",
-    activated_by_user_id: user.id,
-    activated_at: now,
-    updated_at: now,
-  });
-
-  await wdb.logAudit({
-    action: "campaign_plan.activated",
-    resourceType: "campaign_plan",
-    resourceId: planId,
-    summary: `Activated live campaign "${plan.title}" (${plan.external_campaign_id})`,
-    previousState: { status: "approved_paused" },
-  });
-
-  return c.json({ ok: true, status: "active" });
 });
 
 app.post("/api/w/:wsId/plans/:planId/reject", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   wdb.requireRole("admin");
   const planId = c.req.param("planId");
-  await wdb.updateById("campaign_plans", planId, {
-    status: "rejected",
-    updated_at: new Date().toISOString(),
-  });
+  // Only plans with nothing on the ad account can be rejected. A launched campaign must be paused instead.
+  const rejected = await wdb.all<{ id: string }>(
+    `UPDATE campaign_plans SET status = 'rejected', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE workspace_id = ? AND id = ? AND status IN ('draft', 'pending_approval', 'launch_failed') AND external_campaign_id IS NULL
+     RETURNING id`,
+    planId,
+  );
+  if (rejected.length !== 1) {
+    return c.json({ error: "Only plans that have nothing on the ad account can be rejected. Pause a launched campaign instead." }, 409);
+  }
   await wdb.logAudit({
     action: "campaign_plan.rejected",
     resourceType: "campaign_plan",
@@ -1565,21 +2083,28 @@ app.post("/api/w/:wsId/plans/:planId/reject", async (c) => {
   return c.json({ ok: true, status: "rejected" });
 });
 
-app.post("/api/w/:wsId/plans/:planId/rollback", async (c) => {
+// Pauses the campaign on Meta. Kept at /rollback for existing clients; /pause is the same action.
+const pauseHandler = async (c: Context<{ Bindings: EnvBindings }>) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId")!);
+  try {
+    const result = await pausePlan({ deps: launchDeps(c, wdb), planId: c.req.param("planId")! });
+    return c.json({ ok: true, status: result.status, platformStatus: result.effectiveStatus });
+  } catch (err) {
+    return launchErrorResponse(c, err);
+  }
+};
+app.post("/api/w/:wsId/plans/:planId/pause", pauseHandler);
+app.post("/api/w/:wsId/plans/:planId/rollback", pauseHandler);
+
+// Cleans up a launch that was interrupted or whose cleanup left objects on Meta.
+app.post("/api/w/:wsId/plans/:planId/recover", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
-  wdb.requireRole("admin");
-  const planId = c.req.param("planId");
-  await wdb.updateById("campaign_plans", planId, {
-    status: "rolled_back",
-    updated_at: new Date().toISOString(),
-  });
-  await wdb.logAudit({
-    action: "campaign_plan.rolled_back",
-    resourceType: "campaign_plan",
-    resourceId: planId,
-    summary: `Rolled back and paused campaign plan ${planId}`,
-  });
-  return c.json({ ok: true, status: "rolled_back" });
+  try {
+    const result = await recoverPlanLaunch({ deps: launchDeps(c, wdb), planId: c.req.param("planId") });
+    return c.json({ ok: (result.cleanup?.failed.length ?? 0) === 0, status: result.status, cleanup: result.cleanup });
+  } catch (err) {
+    return launchErrorResponse(c, err);
+  }
 });
 
 app.get("/api/w/:wsId/audit-logs", async (c) => {
@@ -1650,36 +2175,13 @@ app.delete("/api/w/:wsId/byok/:keyId", async (c) => {
 
 app.get("/api/mcp/tokens", async (c) => {
   const user = await requireUser(c);
-  const rows = await c.env.DB.prepare(
-    `SELECT id, client_name, allowed_workspace_ids_json, scope, last_used_at, expires_at, created_at
-     FROM mcp_oauth_tokens
-     WHERE user_id = ? AND revoked_at IS NULL
-     ORDER BY created_at DESC`,
-  )
-    .bind(user.id)
-    .all<{
-      id: string;
-      client_name: string;
-      allowed_workspace_ids_json: string;
-      scope: string;
-      last_used_at: string | null;
-      expires_at: string;
-      created_at: string;
-    }>();
-
-  return c.json({
-    tokens: (rows.results ?? []).map((t) => ({
-      ...t,
-      allowedWorkspaceIds: JSON.parse(t.allowed_workspace_ids_json || "[]"),
-    })),
-  });
+  return c.json({ tokens: await listUserMcpGrants(c.env.DB, user.id) });
 });
 
 app.delete("/api/mcp/tokens/:tokenId", async (c) => {
   const user = await requireUser(c);
-  await c.env.DB.prepare(`UPDATE mcp_oauth_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?`)
-    .bind(new Date().toISOString(), c.req.param("tokenId"), user.id)
-    .run();
+  const revoked = await revokeUserMcpGrant(c.env.DB, user.id, c.req.param("tokenId"));
+  if (!revoked) throw new NotFoundError("Connection not found");
   return c.json({ ok: true });
 });
 
@@ -1961,8 +2463,14 @@ export default {
   async scheduled(controller: ScheduledController, env: EnvBindings, ctx: ExecutionContext) {
     ctx.waitUntil(
       (async () => {
-        const endDate = new Date().toISOString().slice(0, 10);
-        const startDate = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+        await ensureD1Schema(env.DB);
+        if (controller.cron === "0 * * * *") {
+          const dispatched = await dispatchScheduledSyncs(env, controller.scheduledTime);
+          console.log(JSON.stringify({ level: "info", message: "scheduled syncs dispatched", dispatched }));
+          return;
+        }
+        // Daily: fatigue alerts on the data the hourly syncs keep fresh.
+        const endDate = new Date(controller.scheduledTime).toISOString().slice(0, 10);
         const workspaces = await env.DB.prepare(`SELECT id FROM workspaces`).all<{ id: string }>();
         for (const ws of workspaces.results ?? []) {
           const wdb = WorkspaceDB.openSystem(env.DB, ws.id, `cron:${controller.cron}`);
@@ -1981,7 +2489,6 @@ export default {
               });
             }
           }
-          void startDate;
         }
       })(),
     );

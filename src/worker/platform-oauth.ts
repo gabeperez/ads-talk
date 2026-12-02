@@ -1,13 +1,31 @@
 import type { Context } from "hono";
 import { z } from "zod";
-import { syncWorkspaceConnections } from "../connectors/platform-sync.ts";
+import { hasLiveSync } from "../connectors/adapters/index.ts";
+import {
+  GOOGLE_ADS_BASE,
+  googleAdsHeaders,
+  googleAdsSearchStream,
+  normalizeCustomerId,
+} from "../connectors/adapters/google-ads.ts";
+import { LINKEDIN_REST_BASE, linkedinGetAll, linkedinHeaders } from "../connectors/adapters/linkedin-ads.ts";
+import { META_GRAPH_BASE, META_GRAPH_VERSION, metaGetAll } from "../connectors/adapters/meta-graph.ts";
+import { tiktokGet } from "../connectors/adapters/tiktok-ads.ts";
+import { saveConnection } from "../connectors/connections.ts";
+import { fetchJson } from "../connectors/http.ts";
 import { createId, randomToken, sha256Hex } from "../core/crypto.ts";
 import type { ChannelId, EnvBindings } from "../core/types.ts";
 import { AccessDeniedError, NotFoundError, WorkspaceDB } from "../core/workspace-db.ts";
 import { getVault, openWorkspaceForUser } from "./auth.ts";
 import { getBaseUrl } from "./mcp-server.ts";
+import { isoDaysAgo, startConnectionSync } from "./sync-dispatch.ts";
 
-export type OAuthProviderId = "meta" | "google" | "tiktok" | "linkedin" | "x";
+// X is intentionally absent: the X Ads API needs OAuth 1.0a plus separate Ads API
+// approval, so X data comes in through CSV or the Windsor bridge for now.
+export type OAuthProviderId = "meta" | "google" | "tiktok" | "linkedin";
+const PROVIDERS: OAuthProviderId[] = ["meta", "google", "tiktok", "linkedin"];
+
+// Channels whose connection may also hold write credentials (campaign launches).
+const WRITE_CAPABLE: Partial<Record<string, string>> = { meta_ads: "ads_management" };
 
 export interface DiscoveredAccount {
   channel: ChannelId;
@@ -15,6 +33,8 @@ export interface DiscoveredAccount {
   accountName: string;
   subtitle?: string;
   pageAccessToken?: string;
+  // Merged into the connection metadata on confirm (currency, loginCustomerId, ...).
+  metadata?: Record<string, unknown>;
 }
 
 interface StoredTokenPayload {
@@ -22,6 +42,8 @@ interface StoredTokenPayload {
   refreshToken?: string;
   expiresAt?: string;
   scope?: string;
+  grantedScopes?: string[];
+  platformUserId?: string;
 }
 
 export interface OAuthProviderInfo {
@@ -75,21 +97,13 @@ export function getOAuthProvidersStatus(env: EnvBindings, baseUrl: string): OAut
       configured: Boolean(env.LINKEDIN_CLIENT_ID && env.LINKEDIN_CLIENT_SECRET),
       callbackUrl: `${baseUrl}/api/oauth/linkedin/callback`,
     },
-    {
-      id: "x",
-      label: "X",
-      channels: ["x_ads"],
-      channelSummary: "X Ads & Account Analytics",
-      configured: Boolean(env.X_CLIENT_ID && env.X_CLIENT_SECRET),
-      callbackUrl: `${baseUrl}/api/oauth/x/callback`,
-    },
   ];
 }
 
 export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBindings }>) {
-  const wsId = c.req.param("wsId") || "";
+  const wsId = c.req.param("wsId") ?? "";
   const provider = c.req.param("provider") as OAuthProviderId;
-  if (!["meta", "google", "tiktok", "linkedin", "x"].includes(provider)) {
+  if (!PROVIDERS.includes(provider)) {
     return c.json({ error: `Unsupported OAuth provider: ${provider}` }, 400);
   }
 
@@ -100,7 +114,7 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
   const callbackUrl = `${baseUrl}/api/oauth/${provider}/callback`;
   const rawState = randomToken(32);
   const stateHash = await sha256Hex(rawState);
-  const codeVerifier = provider === "x" ? randomToken(48) : null;
+  const codeVerifier: string | null = null;
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
   await c.env.DB.prepare(
@@ -116,15 +130,12 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
     if (!c.env.META_APP_ID || !c.env.META_APP_SECRET) {
       return c.json({ error: "Meta OAuth is not configured on this server (missing META_APP_ID / META_APP_SECRET)" }, 400);
     }
-    const url = new URL("https://www.facebook.com/v22.0/dialog/oauth");
+    const url = new URL(`https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth`);
     url.searchParams.set("client_id", c.env.META_APP_ID);
     url.searchParams.set("redirect_uri", callbackUrl);
     url.searchParams.set("state", rawState);
     url.searchParams.set("response_type", "code");
-    url.searchParams.set(
-      "scope",
-      "ads_read,ads_management,business_management,pages_show_list,pages_read_engagement",
-    );
+    url.searchParams.set("scope", metaOAuthScopes(c.env).join(","));
     authorizeUrl = url.toString();
   } else if (provider === "google") {
     if (!c.env.GOOGLE_CLIENT_ID || !c.env.GOOGLE_CLIENT_SECRET) {
@@ -143,9 +154,9 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
       "https://www.googleapis.com/auth/yt-analytics.readonly",
       "https://www.googleapis.com/auth/youtube.readonly",
     ];
-    if (c.env.GOOGLE_ADS_DEVELOPER_TOKEN) {
-      scopes.push("https://www.googleapis.com/auth/adwords");
-    }
+    // Google retired developer tokens on 2026-09-09; Ads access needs only this scope plus
+    // API access approved for the Cloud project.
+    scopes.push("https://www.googleapis.com/auth/adwords");
     url.searchParams.set("scope", scopes.join(" "));
     authorizeUrl = url.toString();
   } else if (provider === "tiktok") {
@@ -168,20 +179,6 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
     url.searchParams.set("state", rawState);
     url.searchParams.set("scope", "r_ads r_ads_reporting rw_ads");
     authorizeUrl = url.toString();
-  } else if (provider === "x") {
-    if (!c.env.X_CLIENT_ID || !c.env.X_CLIENT_SECRET) {
-      return c.json({ error: "X OAuth is not configured on this server (missing X_CLIENT_ID / X_CLIENT_SECRET)" }, 400);
-    }
-    const challenge = await pkceChallengeS256(codeVerifier!);
-    const url = new URL("https://twitter.com/i/oauth2/authorize");
-    url.searchParams.set("response_type", "code");
-    url.searchParams.set("client_id", c.env.X_CLIENT_ID);
-    url.searchParams.set("redirect_uri", callbackUrl);
-    url.searchParams.set("state", rawState);
-    url.searchParams.set("scope", "tweet.read users.read offline.access");
-    url.searchParams.set("code_challenge", challenge);
-    url.searchParams.set("code_challenge_method", "S256");
-    authorizeUrl = url.toString();
   }
 
   return c.json({ authorizeUrl });
@@ -189,67 +186,64 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
 
 async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAccount[]> {
   const discovered: DiscoveredAccount[] = [];
-  const auth = encodeURIComponent(accessToken);
 
-  // 1. Meta Ad Accounts
+  // 1. Ad accounts (paginated; agencies often manage more than one page of accounts).
   try {
-    const adRes = await fetch(
-      `https://graph.facebook.com/v22.0/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=50&access_token=${auth}`,
+    const { rows } = await metaGetAll<{ id: string; name?: string; currency?: string }>(
+      `${META_GRAPH_BASE}/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=100`,
+      accessToken,
+      10,
     );
-    if (adRes.ok) {
-      const json = (await adRes.json()) as {
-        data?: Array<{ id: string; name?: string; currency?: string; account_status?: number }>;
-      };
-      for (const acc of json.data ?? []) {
-        discovered.push({
-          channel: "meta_ads",
-          accountId: acc.id,
-          accountName: acc.name || acc.id,
-          subtitle: `Meta Ads · ${acc.currency || "USD"}`,
-        });
-      }
+    for (const acc of rows) {
+      discovered.push({
+        channel: "meta_ads",
+        accountId: acc.id,
+        accountName: acc.name || acc.id,
+        subtitle: `Meta Ads · ${acc.currency || "USD"}`,
+      });
     }
   } catch {
-    // Non-fatal: continue discovering pages/IG
+    // Non-fatal: the user may have granted Pages access only.
   }
 
-  // 2. Facebook Pages & linked Instagram Business Accounts
+  // 2. Facebook Pages and their linked Instagram professional accounts.
   try {
-    let pageRes = await fetch(
-      `https://graph.facebook.com/v22.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=50&access_token=${auth}`,
+    const { rows } = await metaGetAll<{
+      id: string;
+      name?: string;
+      access_token?: string;
+      instagram_business_account?: { id: string; username?: string; name?: string };
+    }>(
+      `${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=100`,
+      accessToken,
+      10,
+    ).catch(() =>
+      // The instagram_business_account field errors when the Instagram permissions were
+      // not granted; Pages alone still work.
+      metaGetAll<{
+        id: string;
+        name?: string;
+        access_token?: string;
+        instagram_business_account?: { id: string; username?: string; name?: string };
+      }>(`${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token&limit=100`, accessToken, 10),
     );
-    if (!pageRes.ok) {
-      pageRes = await fetch(
-        `https://graph.facebook.com/v22.0/me/accounts?fields=id,name,access_token&limit=50&access_token=${auth}`,
-      );
-    }
-    if (pageRes.ok) {
-      const json = (await pageRes.json()) as {
-        data?: Array<{
-          id: string;
-          name?: string;
-          access_token?: string;
-          instagram_business_account?: { id: string; username?: string; name?: string };
-        }>;
-      };
-      for (const page of json.data ?? []) {
+    for (const page of rows) {
+      discovered.push({
+        channel: "facebook_organic",
+        accountId: page.id,
+        accountName: page.name || `Page ${page.id}`,
+        subtitle: "Facebook Page",
+        pageAccessToken: page.access_token,
+      });
+      if (page.instagram_business_account?.id) {
+        const ig = page.instagram_business_account;
         discovered.push({
-          channel: "facebook_organic",
-          accountId: page.id,
-          accountName: page.name || `Page ${page.id}`,
-          subtitle: "Facebook Page Organic",
+          channel: "instagram_organic",
+          accountId: ig.id,
+          accountName: ig.username ? `@${ig.username}` : ig.name || `IG ${ig.id}`,
+          subtitle: `Instagram (${page.name || "linked page"})`,
           pageAccessToken: page.access_token,
         });
-        if (page.instagram_business_account?.id) {
-          const ig = page.instagram_business_account;
-          discovered.push({
-            channel: "instagram_organic",
-            accountId: ig.id,
-            accountName: ig.username ? `@${ig.username}` : ig.name || `IG ${ig.id}`,
-            subtitle: `Instagram Business (${page.name || "linked page"})`,
-            pageAccessToken: page.access_token,
-          });
-        }
       }
     }
   } catch {
@@ -257,6 +251,112 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
   }
 
   return discovered;
+}
+
+// Base scopes work for any app with the Marketing API use case. The others need extra use
+// cases on the Meta app (Instagram, Page ads); asking for a scope the app has not added makes
+// the whole login fail with "Invalid Scopes", so they are opt-in via META_OPTIONAL_SCOPES.
+const META_BASE_SCOPES = ["ads_read", "ads_management", "business_management", "pages_show_list", "pages_read_engagement"];
+const META_OPTIONAL_SCOPES = new Set(["instagram_basic", "instagram_manage_insights", "pages_manage_ads"]);
+
+export function metaOAuthScopes(env: { META_OPTIONAL_SCOPES?: string }): string[] {
+  const extra = (env.META_OPTIONAL_SCOPES || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => META_OPTIONAL_SCOPES.has(s));
+  return [...new Set([...META_BASE_SCOPES, ...extra])];
+}
+
+async function metaIdentity(accessToken: string): Promise<{ userId?: string; grantedScopes: string[] }> {
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  const out: { userId?: string; grantedScopes: string[] } = { grantedScopes: [] };
+  try {
+    const me = (await (await fetch(`${META_GRAPH_BASE}/me?fields=id`, { headers })).json()) as { id?: string };
+    out.userId = me.id;
+    const perms = (await (await fetch(`${META_GRAPH_BASE}/me/permissions`, { headers })).json()) as {
+      data?: Array<{ permission: string; status: string }>;
+    };
+    out.grantedScopes = (perms.data ?? []).filter((p) => p.status === "granted").map((p) => p.permission);
+  } catch {
+    // Identity is best-effort; missing scopes just means no write access is stored.
+  }
+  return out;
+}
+
+const MAX_GOOGLE_ADS_ROOTS = 25;
+
+export async function discoverGoogleAdsAccounts(
+  accessToken: string,
+  devToken?: string,
+): Promise<DiscoveredAccount[]> {
+  const list = await fetchJson<{ resourceNames?: string[] }>(
+    "Google Ads",
+    `${GOOGLE_ADS_BASE}/customers:listAccessibleCustomers`,
+    { headers: googleAdsHeaders(accessToken, devToken) },
+  );
+  const roots = (list.resourceNames ?? []).map(normalizeCustomerId).slice(0, MAX_GOOGLE_ADS_ROOTS);
+  const byId = new Map<string, DiscoveredAccount>();
+
+  for (const cid of roots) {
+    let info: { descriptiveName?: string; currencyCode?: string; manager?: boolean; testAccount?: boolean } | undefined;
+    try {
+      const { rows } = await googleAdsSearchStream<{ customer?: typeof info }>(
+        cid,
+        "SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.manager, customer.test_account FROM customer",
+        googleAdsHeaders(accessToken, devToken),
+      );
+      info = rows[0]?.customer;
+    } catch {
+      continue; // Cancelled or otherwise unreadable account.
+    }
+    if (!info) continue;
+
+    if (!info.manager) {
+      byId.set(cid, {
+        channel: "google_ads",
+        accountId: cid,
+        accountName: info.descriptiveName || `Google Ads ${cid}`,
+        subtitle: `Google Ads · ${info.currencyCode || "unknown currency"}${info.testAccount ? " · test account" : ""}`,
+        metadata: { currency: info.currencyCode ?? null, loginCustomerId: null },
+      });
+      continue;
+    }
+
+    try {
+      const { rows } = await googleAdsSearchStream<{
+        customerClient?: {
+          id?: string;
+          descriptiveName?: string;
+          currencyCode?: string;
+          manager?: boolean;
+          testAccount?: boolean;
+        };
+      }>(
+        cid,
+        `SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code,
+  customer_client.manager, customer_client.test_account, customer_client.status
+FROM customer_client
+WHERE customer_client.manager = FALSE AND customer_client.status = 'ENABLED'`,
+        googleAdsHeaders(accessToken, devToken, cid),
+      );
+      for (const row of rows) {
+        const client = row.customerClient;
+        const id = client?.id ? String(client.id) : "";
+        // Direct access wins over a manager route; direct roots also overwrite later.
+        if (!id || byId.has(id)) continue;
+        byId.set(id, {
+          channel: "google_ads",
+          accountId: id,
+          accountName: client?.descriptiveName || `Google Ads ${id}`,
+          subtitle: `Google Ads · ${client?.currencyCode || "unknown currency"} · via ${info.descriptiveName || `manager ${cid}`}`,
+          metadata: { currency: client?.currencyCode ?? null, loginCustomerId: cid },
+        });
+      }
+    } catch {
+      // Non-fatal: skip managers whose hierarchy cannot be read.
+    }
+  }
+  return [...byId.values()];
 }
 
 async function discoverGoogleAccounts(
@@ -317,36 +417,70 @@ async function discoverGoogleAccounts(
     // Non-fatal
   }
 
-  // 3. Google Ads Accessible Customers (when Developer Token is set)
-  if (googleAdsDevToken) {
-    try {
-      const adsRes = await fetch(
-        "https://googleads.googleapis.com/v18/customers:listAccessibleCustomers",
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "developer-token": googleAdsDevToken,
-          },
-        },
-      );
-      if (adsRes.ok) {
-        const json = (await adsRes.json()) as { resourceNames?: string[] };
-        for (const resName of json.resourceNames ?? []) {
-          const cid = resName.replace(/^customers\//, "");
-          discovered.push({
-            channel: "google_ads",
-            accountId: cid,
-            accountName: `Google Ads ${cid}`,
-            subtitle: "Google Ads Customer Account",
-          });
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
+  // 3. Google Ads: directly accessible customers, plus every client account under each
+  // accessible manager (MCC). Client accounts are queried through the manager, so the
+  // manager id is kept as loginCustomerId for the sync.
+  try {
+    discovered.push(...(await discoverGoogleAdsAccounts(accessToken, googleAdsDevToken)));
+  } catch {
+    // Non-fatal: the token may not carry the adwords scope.
   }
 
   return discovered;
+}
+
+// Names and currencies for the advertisers the TikTok token was granted. advertiser/info
+// takes a JSON array of ids; batches stay small because the documented max is unstated.
+export async function discoverTikTokAdvertisers(accessToken: string, advertiserIds: string[]): Promise<DiscoveredAccount[]> {
+  const info = new Map<string, { name?: string; currency?: string; timezone?: string; status?: string }>();
+  for (let i = 0; i < advertiserIds.length; i += 50) {
+    try {
+      const data = await tiktokGet<{
+        list?: Array<{ advertiser_id: string | number; name?: string; currency?: string; timezone?: string; status?: string }>;
+      }>(
+        "advertiser/info/",
+        {
+          advertiser_ids: advertiserIds.slice(i, i + 50),
+          fields: ["advertiser_id", "name", "currency", "timezone", "status"],
+        },
+        accessToken,
+      );
+      for (const a of data.list ?? []) info.set(String(a.advertiser_id), a);
+    } catch {
+      // Non-fatal: fall back to bare advertiser ids.
+    }
+  }
+  return advertiserIds.map((advId) => {
+    const a = info.get(advId);
+    return {
+      channel: "tiktok_ads" as const,
+      accountId: advId,
+      accountName: a?.name || `TikTok Advertiser ${advId}`,
+      subtitle: `TikTok Ads · ${a?.currency || "unknown currency"}${a?.timezone ? ` · ${a.timezone}` : ""}`,
+      metadata: { currency: a?.currency ?? null, timezone: a?.timezone ?? null },
+    };
+  });
+}
+
+export async function discoverLinkedInAdAccounts(accessToken: string): Promise<DiscoveredAccount[]> {
+  try {
+    const accounts = await linkedinGetAll<{
+      id: number | string;
+      name?: string;
+      currency?: string;
+      status?: string;
+      test?: boolean;
+    }>(`${LINKEDIN_REST_BASE}/adAccounts?q=search`, linkedinHeaders(accessToken), 1000);
+    return accounts.map((el) => ({
+      channel: "linkedin_ads" as const,
+      accountId: String(el.id),
+      accountName: el.name || `LinkedIn Account ${el.id}`,
+      subtitle: `LinkedIn Ads · ${el.currency || "unknown currency"}${el.status ? ` · ${el.status}` : ""}${el.test ? " · test" : ""}`,
+      metadata: { currency: el.currency ?? null },
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBindings }>) {
@@ -393,7 +527,7 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
 
   try {
     if (provider === "meta") {
-      const tokenUrl = new URL("https://graph.facebook.com/v22.0/oauth/access_token");
+      const tokenUrl = new URL(`${META_GRAPH_BASE}/oauth/access_token`);
       tokenUrl.searchParams.set("client_id", c.env.META_APP_ID || "");
       tokenUrl.searchParams.set("client_secret", c.env.META_APP_SECRET || "");
       tokenUrl.searchParams.set("redirect_uri", callbackUrl);
@@ -412,7 +546,7 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
       // Upgrade to 60-day long-lived token
       let finalToken = tokJson.access_token;
       let expiresIn = tokJson.expires_in || 3600;
-      const llUrl = new URL("https://graph.facebook.com/v22.0/oauth/access_token");
+      const llUrl = new URL(`${META_GRAPH_BASE}/oauth/access_token`);
       llUrl.searchParams.set("grant_type", "fb_exchange_token");
       llUrl.searchParams.set("client_id", c.env.META_APP_ID || "");
       llUrl.searchParams.set("client_secret", c.env.META_APP_SECRET || "");
@@ -426,9 +560,12 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
         }
       }
 
+      const identity = await metaIdentity(finalToken);
       tokenPayload = {
         accessToken: finalToken,
         expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString(),
+        grantedScopes: identity.grantedScopes,
+        platformUserId: identity.userId,
       };
       discovered = await discoverMetaAccounts(finalToken);
     } else if (provider === "google") {
@@ -459,6 +596,7 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
         refreshToken: tokJson.refresh_token,
         expiresAt: new Date(Date.now() + (tokJson.expires_in || 3600) * 1000).toISOString(),
         scope: tokJson.scope,
+        grantedScopes: (tokJson.scope || "").split(" ").filter(Boolean),
       };
       discovered = await discoverGoogleAccounts(tokJson.access_token, c.env.GOOGLE_ADS_DEVELOPER_TOKEN);
     } else if (provider === "tiktok") {
@@ -479,13 +617,9 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
       if (!tokRes.ok || !tokJson.data?.access_token) {
         throw new Error(tokJson.message || "TikTok token exchange failed");
       }
+      // Marketing API access tokens do not expire; they stay valid until revoked.
       tokenPayload = { accessToken: tokJson.data.access_token };
-      discovered = (tokJson.data.advertiser_ids ?? []).map((advId) => ({
-        channel: "tiktok_ads" as const,
-        accountId: advId,
-        accountName: `TikTok Advertiser ${advId}`,
-        subtitle: "TikTok Ads Manager",
-      }));
+      discovered = await discoverTikTokAdvertisers(tokJson.data.access_token, tokJson.data.advertiser_ids ?? []);
     } else if (provider === "linkedin") {
       const form = new URLSearchParams({
         grant_type: "authorization_code",
@@ -502,6 +636,8 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
       const tokJson = (await tokRes.json()) as {
         access_token?: string;
         expires_in?: number;
+        refresh_token?: string;
+        scope?: string;
         error_description?: string;
       };
       if (!tokRes.ok || !tokJson.access_token) {
@@ -509,76 +645,21 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
       }
       tokenPayload = {
         accessToken: tokJson.access_token,
-        expiresAt: new Date(Date.now() + (tokJson.expires_in || 5184000) * 1000).toISOString(),
-      };
-      const acctRes = await fetch("https://api.linkedin.com/rest/adAccounts?q=search", {
-        headers: {
-          Authorization: `Bearer ${tokJson.access_token}`,
-          "Linkedin-Version": "202501",
-          "X-Restli-Protocol-Version": "2.0.0",
-        },
-      });
-      if (acctRes.ok) {
-        const acctJson = (await acctRes.json()) as {
-          elements?: Array<{ id: number | string; name?: string; currency?: string }>;
-        };
-        discovered = (acctJson.elements ?? []).map((el) => ({
-          channel: "linkedin_ads" as const,
-          accountId: String(el.id),
-          accountName: el.name || `LinkedIn Account ${el.id}`,
-          subtitle: `LinkedIn Ads · ${el.currency || "USD"}`,
-        }));
-      }
-    } else {
-      // X OAuth 2.0 + PKCE
-      const basic = btoa(`${c.env.X_CLIENT_ID || ""}:${c.env.X_CLIENT_SECRET || ""}`);
-      const form = new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: callbackUrl,
-        code_verifier: stateRow.code_verifier || "",
-      });
-      const tokRes = await fetch("https://api.twitter.com/2/oauth2/token", {
-        method: "POST",
-        headers: {
-          Authorization: `Basic ${basic}`,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: form.toString(),
-      });
-      const tokJson = (await tokRes.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error_description?: string;
-      };
-      if (!tokRes.ok || !tokJson.access_token) {
-        throw new Error(tokJson.error_description || "X token exchange failed");
-      }
-      tokenPayload = {
-        accessToken: tokJson.access_token,
         refreshToken: tokJson.refresh_token,
-        expiresAt: new Date(Date.now() + (tokJson.expires_in || 7200) * 1000).toISOString(),
+        expiresAt: new Date(Date.now() + (tokJson.expires_in || 5184000) * 1000).toISOString(),
+        scope: tokJson.scope,
       };
-      const meRes = await fetch("https://api.twitter.com/2/users/me", {
-        headers: { Authorization: `Bearer ${tokJson.access_token}` },
-      });
-      if (meRes.ok) {
-        const meJson = (await meRes.json()) as { data?: { id: string; username?: string; name?: string } };
-        if (meJson.data) {
-          discovered.push({
-            channel: "x_ads",
-            accountId: meJson.data.id,
-            accountName: meJson.data.username ? `@${meJson.data.username}` : meJson.data.name || meJson.data.id,
-            subtitle: "X Connected Account",
-          });
-        }
-      }
+      discovered = await discoverLinkedInAdAccounts(tokJson.access_token);
+    } else {
+      throw new Error(`Unsupported provider: ${provider}`);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : "OAuth callback failed";
     return c.redirect(`${settingsBase}&oauth_error=${encodeURIComponent(msg)}`, 302);
   }
+
+  // Only offer accounts we can actually sync; others would show as connected but stay empty.
+  discovered = discovered.filter((d) => hasLiveSync(d.channel));
 
   // Encrypt pending token + page tokens under the workspace DEK
   const ws = await c.env.DB.prepare(
@@ -624,7 +705,7 @@ export async function handlePlatformOAuthCallback(c: Context<{ Bindings: EnvBind
 }
 
 export async function handleGetPendingOAuthSelection(c: Context<{ Bindings: EnvBindings }>) {
-  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId") || "");
+  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId") ?? "");
   wdb.requireRole("admin");
 
   const row = await c.env.DB.prepare(
@@ -632,7 +713,7 @@ export async function handleGetPendingOAuthSelection(c: Context<{ Bindings: EnvB
      FROM platform_oauth_pending
      WHERE id = ? AND workspace_id = ? AND user_id = ? AND expires_at > ?`,
   )
-    .bind(c.req.param("pendingId") || "", wdb.workspaceId, user.id, new Date().toISOString())
+    .bind(c.req.param("pendingId"), wdb.workspaceId, user.id, new Date().toISOString())
     .first<{
       id: string;
       provider: OAuthProviderId;
@@ -651,7 +732,7 @@ export async function handleGetPendingOAuthSelection(c: Context<{ Bindings: EnvB
 }
 
 export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: EnvBindings }>) {
-  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId") || "");
+  const { user, wdb } = await openWorkspaceForUser(c, c.req.param("wsId") ?? "");
   wdb.requireRole("admin");
 
   const body = z
@@ -669,7 +750,7 @@ export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: 
     .parse(await c.req.json());
 
   const row = await c.env.DB.prepare(
-    `SELECT id, provider, encrypted_token_payload, expires_at
+    `SELECT id, provider, encrypted_token_payload, discovered_accounts_json, expires_at
      FROM platform_oauth_pending
      WHERE id = ? AND workspace_id = ? AND user_id = ? AND expires_at > ?`,
   )
@@ -678,10 +759,20 @@ export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: 
       id: string;
       provider: OAuthProviderId;
       encrypted_token_payload: string;
+      discovered_accounts_json: string;
       expires_at: string;
     }>();
 
   if (!row) throw new AccessDeniedError("OAuth selection expired. Please sign in again.");
+
+  // Only accounts the platform actually returned for this token can be connected.
+  const offeredList = JSON.parse(row.discovered_accounts_json) as DiscoveredAccount[];
+  const offered = new Set(offeredList.map((a) => `${a.channel}:${a.accountId}`));
+  const discoveredMeta = new Map(offeredList.map((a) => [`${a.channel}:${a.accountId}`, a.metadata ?? {}]));
+  const notOffered = body.selected.filter((s) => !offered.has(`${s.channel}:${s.accountId}`));
+  if (notOffered.length > 0) {
+    throw new AccessDeniedError("Selection includes accounts that were not returned by the platform.");
+  }
 
   const ws = await wdb.getWorkspace();
   const vault = getVault(c.env, c.req.url);
@@ -715,17 +806,34 @@ export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: 
       `conn:${channel}:read`,
     );
 
-    const connId = createId("con");
-    await wdb.upsert("connections", {
-      id: connId,
+    // Store write access only when the platform actually granted the management scope.
+    const writeScope = WRITE_CAPABLE[channel];
+    const canWrite = Boolean(writeScope && decrypted.tokenPayload.grantedScopes?.includes(writeScope));
+    const encryptedWrite = canWrite
+      ? await vault.encryptForWorkspace(
+          ws.id,
+          ws.wrapped_dek,
+          ws.kek_version,
+          JSON.stringify(credObj),
+          `conn:${channel}:write`,
+        )
+      : null;
+
+    const connId = await saveConnection(wdb, {
       channel,
-      auth_mode: "oauth",
-      status: "connected",
-      account_id: item.accountId.trim(),
-      account_name: item.accountName.trim(),
-      encrypted_read_credentials: encryptedRead,
-      encrypted_write_credentials: null,
-      metadata_json: JSON.stringify({ provider: row.provider, oauthConnected: true }),
+      authMode: "oauth",
+      accountId: item.accountId,
+      accountName: item.accountName,
+      encryptedRead,
+      encryptedWrite,
+      metadata: {
+        ...discoveredMeta.get(`${channel}:${item.accountId}`),
+        provider: row.provider,
+        oauthConnected: true,
+        hasWriteToken: canWrite,
+        platformUserId: decrypted.tokenPayload.platformUserId ?? null,
+        connectedByUserId: user.id,
+      },
     });
     createdIds.push(connId);
 
@@ -741,29 +849,18 @@ export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: 
   // Delete pending selection immediately after confirmation
   await c.env.DB.prepare(`DELETE FROM platform_oauth_pending WHERE id = ?`).bind(row.id).run();
 
-  // Immediately pull the last 365 days of live performance data for every newly connected account
-  const endDate = new Date().toISOString().slice(0, 10);
-  const startDate = new Date(Date.now() - 364 * 86_400_000).toISOString().slice(0, 10);
-  const syncResults = await syncWorkspaceConnections({
-    wdb,
-    storage: c.env.STORAGE,
-    vault,
-    startDate,
-    endDate,
-    connectionIds: createdIds,
-    oauthRefresh: {
-      googleClientId: c.env.GOOGLE_CLIENT_ID,
-      googleClientSecret: c.env.GOOGLE_CLIENT_SECRET,
-    },
-  });
+  // Kick off a 365-day backfill for each new connection so dashboards fill right away.
+  for (const connectionId of createdIds) {
+    await startConnectionSync({
+      env: c.env,
+      workspaceId: wdb.workspaceId,
+      connectionId,
+      trigger: "backfill",
+      startDate: isoDaysAgo(364),
+      endDate: new Date().toISOString().slice(0, 10),
+      waitUntil: (p) => c.executionCtx.waitUntil(p),
+    });
+  }
 
-  return c.json(
-    {
-      ok: true,
-      connectedCount: createdIds.length,
-      connectionIds: createdIds,
-      syncResults,
-    },
-    201,
-  );
+  return c.json({ ok: true, connectedCount: createdIds.length, connectionIds: createdIds }, 201);
 }

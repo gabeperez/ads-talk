@@ -96,6 +96,8 @@ export interface GuardrailCheckResult {
 
 export interface EnvBindings {
   DB: D1Database;
+  // Durable per-connection sync runs (see src/worker/sync-workflow.ts).
+  SYNC_WORKFLOW?: Workflow<import("../worker/sync-workflow.ts").SyncWorkflowParams>;
   STORAGE: R2Bucket;
   WORKSPACE_AGENT: DurableObjectNamespace;
   ASSETS?: Fetcher;
@@ -110,6 +112,7 @@ export interface EnvBindings {
   TURNSTILE_SECRET_KEY?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
+  META_OPTIONAL_SCOPES?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_ADS_DEVELOPER_TOKEN?: string;
@@ -121,4 +124,15 @@ export interface EnvBindings {
   X_CLIENT_SECRET?: string;
   CLOUDFLARE_AI_GATEWAY_URL?: string;
   DEFAULT_GEMINI_API_KEY?: string;
+  // Transactional email (Cloudflare Email Service). Both must be set or mail is skipped.
+  EMAIL?: SendEmail;
+  EMAIL_FROM?: string;
+  // Cloudflare Rate Limiting bindings. Each is optional so local dev and tests no-op.
+  RL_LOGIN_IP?: RateLimit;
+  RL_LOGIN_EMAIL?: RateLimit;
+  RL_SIGNUP?: RateLimit;
+  RL_ACCOUNT_EMAIL?: RateLimit;
+  RL_OAUTH?: RateLimit;
+  RL_MCP?: RateLimit;
+  RL_SHARE?: RateLimit;
 }

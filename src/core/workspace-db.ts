@@ -29,7 +29,8 @@ export type TenantTable =
   | "guardrail_policies"
   | "campaign_plans"
   | "audit_logs"
-  | "alert_configs";
+  | "alert_configs"
+  | "sync_runs";
 
 // Structural tenant isolation boundary:
 // Handlers, semantic queries, connectors, and MCP tools receive WorkspaceDB (never raw env.DB).
@@ -133,6 +134,31 @@ export class WorkspaceDB {
     const values = cols.map((c) => payload[c]);
     const sql = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`;
     return this.db.prepare(sql).bind(...values).run();
+  }
+
+  // Batched idempotent upsert: INSERT ... ON CONFLICT(workspace_id, <conflictCols>) DO UPDATE.
+  // Every row gets workspace_id injected; rows must all share the same column set.
+  async upsertRows(
+    table: TenantTable,
+    rows: Array<Record<string, unknown>>,
+    conflictCols: string[],
+    updateCols: string[],
+  ): Promise<number> {
+    if (rows.length === 0) return 0;
+    const cols = [...Object.keys(rows[0]!).filter((c) => c !== "workspace_id"), "workspace_id"];
+    const placeholders = cols.map(() => "?").join(", ");
+    const setClause = updateCols.map((c) => `${c} = excluded.${c}`).join(", ");
+    const sql = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})
+      ON CONFLICT(workspace_id, ${conflictCols.join(", ")}) DO UPDATE SET ${setClause}`;
+    const CHUNK = 50;
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const stmts = rows.slice(i, i + CHUNK).map((row) => {
+        const payload: Record<string, unknown> = { ...row, workspace_id: this.ctx.workspaceId };
+        return this.db.prepare(sql).bind(...cols.map((c) => payload[c] ?? null));
+      });
+      await this.db.batch(stmts);
+    }
+    return rows.length;
   }
 
   async upsert(table: TenantTable, data: Record<string, unknown>): Promise<D1Result> {

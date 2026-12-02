@@ -11,9 +11,11 @@ import {
   ShieldCheck,
   SignOut,
   SquaresFour,
+  UserCircle,
   UsersThree,
   X,
 } from "@phosphor-icons/react";
+import { EmailVerificationBanner } from "./EmailVerificationBanner.tsx";
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useNavigate, useParams } from "react-router-dom";
 import { apiFetch, type AuthUser, type WorkspaceLabel, type WorkspaceSummary } from "../lib/api.ts";
@@ -231,6 +233,14 @@ export function WorkspaceLayout({
               {user.email}
             </span>
           </div>
+          <Link
+            to="/account"
+            aria-label="Account"
+            className="flex min-h-[44px] items-center justify-center gap-2 rounded-md px-3 text-sm font-medium lg:justify-start"
+          >
+            <UserCircle size={20} aria-hidden="true" />
+            <span className="hidden lg:inline">Account</span>
+          </Link>
           <div className="flex flex-col items-center gap-2 lg:flex-row lg:justify-between">
             <ThemeToggle />
             <button
@@ -307,6 +317,7 @@ export function WorkspaceLayout({
         </header>
 
         <main className="mobile-nav-pad mx-auto w-full max-w-7xl flex-1 px-4 py-6 md:px-6">
+          <EmailVerificationBanner user={user} />
           <Outlet
             context={
               {
@@ -396,6 +407,14 @@ export function WorkspaceLayout({
                   {slug}
                 </Link>
               ))}
+              <Link
+                to="/account"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex min-h-[44px] items-center rounded-md border px-4 text-sm font-medium"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                Account
+              </Link>
               <div className="flex items-center justify-between pt-3">
                 <ThemeToggle />
                 <button type="button" onClick={() => void onLogout()} className="btn-secondary">
