@@ -1,3 +1,5 @@
+import type { BrandOption } from "./brand-types.ts";
+
 // Contract between GET /api/w/:wsId/report (server) and the Overview page (client).
 // All money is in the workspace currency (rows are FX-converted on sync).
 
@@ -10,6 +12,7 @@ export interface ReportQuery {
   accountIds?: string[]; // platform account ids (connections.account_id); empty = all
   campaignIds?: string[]; // internal campaigns.id; empty = all in the selected accounts
   channels?: string[]; // ChannelId values; empty = all
+  brandIds?: string[]; // brands.id; expands to their accounts (intersected with accountIds when both are set)
 }
 
 // Raw additive totals. Funnel fields are 0 when the platform does not report them.
@@ -59,6 +62,9 @@ export interface DailyPoint extends MetricTotals {
 
 export interface AccountOption {
   connectionId: string;
+  brandId: string | null;
+  brandName: string | null;
+  parentName: string | null; // GA4 account, Meta business, Google Ads manager
   accountId: string;
   accountName: string;
   channel: string;
@@ -129,7 +135,7 @@ export interface ReportResponse {
     failedAccounts: Array<{ accountName: string; error: string }>;
   };
   notes: string[]; // data caveats to show verbatim (e.g. unconverted currency, approx reach)
-  options: { accounts: AccountOption[]; campaigns: CampaignOption[] }; // for the pickers
+  options: { accounts: AccountOption[]; campaigns: CampaignOption[]; brands: BrandOption[] }; // for the pickers
   totals: MetricSet;
   previous: MetricSet | null;
   budget: {
