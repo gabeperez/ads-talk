@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
+import { safeNextPath } from "../lib/session.ts";
 import { TurnstileWidget, useTurnstileSiteKey } from "../components/TurnstileWidget.tsx";
 import { trackSignupConversion } from "../lib/analytics.ts";
 import { ApiError, apiFetch } from "../lib/api.ts";
@@ -62,12 +63,8 @@ export function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => Promise<void
         throw new ApiError(res.status, data.error || `Sign in failed (${res.status})`);
       }
       await onAuthSuccess();
-      const next = params.get("next");
-      if (next && next.startsWith("/")) {
-        window.location.assign(next);
-      } else {
-        navigate("/app");
-      }
+      // Same-site paths only, so a crafted ?next= link cannot send people off the site.
+      navigate(safeNextPath(window.location.search) ?? "/app", { replace: true });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Sign in failed");
     } finally {

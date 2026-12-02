@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { homePathFor, loginPathFor, safeNextPath } from "./lib/session.ts";
 import { WorkspaceLayout } from "./components/WorkspaceLayout.tsx";
 import { trackPageView } from "./lib/analytics.ts";
 import { apiFetch, type AuthUser, type WorkspaceSummary } from "./lib/api.ts";
@@ -70,12 +71,24 @@ export function App() {
 
   return (
     <Routes>
-      <Route path="/" element={<LandingPage />} />
+      <Route path="/" element={user ? <Navigate to={homePathFor(workspaces)} replace /> : <LandingPage />} />
       <Route path="/privacy" element={<PrivacyPolicyPage />} />
       <Route path="/terms" element={<TermsOfServicePage />} />
       <Route path="/data-deletion" element={<DataDeletionPage />} />
-      <Route path="/login" element={<LoginPage onAuthSuccess={loadSession} />} />
-      <Route path="/signup" element={<SignupPage onAuthSuccess={loadSession} />} />
+      <Route
+        path="/login"
+        element={
+          user ? (
+            <Navigate to={safeNextPath(location.search) ?? homePathFor(workspaces)} replace />
+          ) : (
+            <LoginPage onAuthSuccess={loadSession} />
+          )
+        }
+      />
+      <Route
+        path="/signup"
+        element={user ? <Navigate to={homePathFor(workspaces)} replace /> : <SignupPage onAuthSuccess={loadSession} />}
+      />
       <Route path="/invite/:token" element={<InviteAcceptPage onAuthSuccess={loadSession} />} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
       <Route path="/reset-password" element={<ResetPasswordPage />} />
@@ -94,7 +107,7 @@ export function App() {
               }}
             />
           ) : (
-            <Navigate to="/login?next=/account" replace />
+            <Navigate to={loginPathFor(location)} replace />
           )
         }
       />
@@ -103,11 +116,7 @@ export function App() {
       <Route
         path="/app"
         element={
-          user && workspaces[0] ? (
-            <Navigate to={`/w/${workspaces[0].id}/overview`} replace />
-          ) : (
-            <Navigate to="/login" replace />
-          )
+          user ? <Navigate to={homePathFor(workspaces)} replace /> : <Navigate to={loginPathFor(location)} replace />
         }
       />
 
@@ -122,7 +131,7 @@ export function App() {
               onLogout={handleLogout}
             />
           ) : (
-            <Navigate to="/login" replace />
+            <Navigate to={loginPathFor(location)} replace />
           )
         }
       >

@@ -60,7 +60,29 @@ export function parseCookie(header: string | undefined, name: string): string | 
   return null;
 }
 
-export function buildSessionCookie(token: string, isSecure: boolean, maxAgeSec = 60 * 60 * 24 * 14): string {
+export const SESSION_TTL_SEC = 60 * 60 * 24 * 30;
+// Active sessions are pushed forward at most once a day, so a daily user stays signed in.
+const SESSION_RENEW_AFTER_MS = 24 * 60 * 60 * 1000;
+
+// Scope the cookie to the app's base domain (ads.gabe.social) so it also covers
+// www.ads.gabe.social. Local and preview hosts keep a host-only cookie.
+export function sessionCookieDomain(requestUrl: string, appBaseUrl?: string): string | null {
+  if (!appBaseUrl) return null;
+  try {
+    const host = new URL(requestUrl).hostname;
+    const base = new URL(appBaseUrl).hostname;
+    return host === base || host.endsWith(`.${base}`) ? base : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildSessionCookie(
+  token: string,
+  isSecure: boolean,
+  maxAgeSec = SESSION_TTL_SEC,
+  domain: string | null = null,
+): string {
   const attrs = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     "Path=/",
@@ -68,32 +90,66 @@ export function buildSessionCookie(token: string, isSecure: boolean, maxAgeSec =
     "SameSite=Lax",
     `Max-Age=${maxAgeSec}`,
   ];
+  if (domain) attrs.push(`Domain=${domain}`);
   if (isSecure) attrs.push("Secure");
   return attrs.join("; ");
 }
 
-export function clearSessionCookie(isSecure: boolean): string {
+export function clearSessionCookie(isSecure: boolean, domain: string | null = null): string {
   const attrs = [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
+  if (domain) attrs.push(`Domain=${domain}`);
   if (isSecure) attrs.push("Secure");
   return attrs.join("; ");
+}
+
+// Sets the session cookie for this request's host. When it is domain-scoped, the older
+// host-only cookie is expired so the browser does not keep two copies.
+export function setSessionCookie(c: Context<{ Bindings: EnvBindings }>, token: string): void {
+  const secure = c.req.url.startsWith("https://");
+  const domain = sessionCookieDomain(c.req.url, c.env.APP_BASE_URL);
+  c.header("Set-Cookie", buildSessionCookie(token, secure, SESSION_TTL_SEC, domain), { append: true });
+  if (domain) c.header("Set-Cookie", clearSessionCookie(secure), { append: true });
+}
+
+export function clearSessionCookies(c: Context<{ Bindings: EnvBindings }>): void {
+  const secure = c.req.url.startsWith("https://");
+  const domain = sessionCookieDomain(c.req.url, c.env.APP_BASE_URL);
+  c.header("Set-Cookie", clearSessionCookie(secure), { append: true });
+  if (domain) c.header("Set-Cookie", clearSessionCookie(secure, domain), { append: true });
 }
 
 export async function getSessionUser(c: Context<{ Bindings: EnvBindings }>): Promise<AuthUser | null> {
   const rawToken = parseCookie(c.req.header("cookie"), SESSION_COOKIE);
   if (!rawToken) return null;
   const tokenHash = await sha256Hex(rawToken);
-  const now = new Date().toISOString();
+  const now = new Date();
 
   const row = await c.env.DB.prepare(
-    `SELECT u.id, u.email, u.display_name, u.email_verified_at
+    `SELECT s.id AS session_id, s.expires_at, u.id, u.email, u.display_name, u.email_verified_at
      FROM sessions s
      JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL`,
   )
-    .bind(tokenHash, now)
-    .first<{ id: string; email: string; display_name: string; email_verified_at: string | null }>();
+    .bind(tokenHash, now.toISOString())
+    .first<{
+      session_id: string;
+      expires_at: string;
+      id: string;
+      email: string;
+      display_name: string;
+      email_verified_at: string | null;
+    }>();
 
   if (!row) return null;
+
+  // Sliding expiry: renew at most once a day, so the session lasts 30 days from last use.
+  const renewedAt = Date.parse(row.expires_at) - SESSION_TTL_SEC * 1000;
+  if (now.getTime() - renewedAt > SESSION_RENEW_AFTER_MS) {
+    const expiresAt = new Date(now.getTime() + SESSION_TTL_SEC * 1000).toISOString();
+    await c.env.DB.prepare(`UPDATE sessions SET expires_at = ? WHERE id = ?`).bind(expiresAt, row.session_id).run();
+    setSessionCookie(c, rawToken);
+  }
+
   return {
     id: row.id,
     email: row.email,
