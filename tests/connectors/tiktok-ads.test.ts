@@ -36,6 +36,18 @@ function routes() {
           : { country_code: "JP", stat_time_day: `${u.searchParams.get("start_date")} 00:00:00` };
         return ok({ list: [{ dimensions: d, metrics: { spend: "4.00", impressions: "100", clicks: "3", conversion: "1" } }], page_info: pageInfo(1, 1) });
       }
+      const requested = JSON.parse(u.searchParams.get("metrics") || "[]") as string[];
+      if (!requested.includes("spend")) {
+        // Funnel report: this advertiser does not support the add-to-cart metric.
+        if (requested.includes("web_event_add_to_cart")) return { code: 40002, message: "Invalid metric: web_event_add_to_cart" };
+        const metrics: Record<string, string> = {};
+        if (requested.includes("complete_payment")) metrics.complete_payment = "2";
+        if (requested.includes("initiate_checkout")) metrics.initiate_checkout = "5";
+        return ok({
+          list: [{ dimensions: { ad_id: "a1", stat_time_day: `${u.searchParams.get("start_date")} 00:00:00` }, metrics }],
+          page_info: pageInfo(1, 1),
+        });
+      }
       // Two pages per chunk to prove pagination is followed.
       return ok({
         list: [
@@ -81,7 +93,7 @@ describe("TikTok Ads adapter", () => {
     const result = await tiktokAdsAdapter.sync(ctx);
 
     expect(TIKTOK_MAX_SPAN_DAYS).toBe(30);
-    const reportCalls = calls.map((c) => new URL(c.url)).filter((u) => u.pathname.endsWith("/report/integrated/get/") && u.searchParams.get("report_type") === "BASIC");
+    const reportCalls = calls.map((c) => new URL(c.url)).filter((u) => u.pathname.endsWith("/report/integrated/get/") && u.searchParams.get("report_type") === "BASIC" && (u.searchParams.get("metrics") || "").includes("spend"));
     // 36 days = 2 chunks x 2 pages.
     expect(reportCalls).toHaveLength(4);
     const first = reportCalls[0]!;
@@ -113,7 +125,14 @@ describe("TikTok Ads adapter", () => {
       revenue: 240,
       video_3s_views: 1600,
       video_thruplays: 180,
+      link_clicks: 80,
+      purchases: 2,
+      checkouts: 5,
+      add_to_cart: 0,
     });
+    // Unsupported funnel names are probed once and remembered on the connection.
+    const conn = wdb.tables.connections?.[0];
+    if (conn) expect(JSON.parse(String(conn.metadata_json)).tiktokFunnelMetrics).toEqual(["complete_payment", "initiate_checkout"]);
     expect(wdb.tables.campaigns![0]).toMatchObject({ external_id: "c1", name: "Spring Sale", daily_budget: 50, currency: "JPY" });
     expect(wdb.tables.creative_assets![0]).toMatchObject({ external_id: "a1", title: "Hook v2", media_type: "video", caption: "Try it" });
     expect(wdb.tables.creative_assets![0]!.r2_thumb_key).toBeTruthy();

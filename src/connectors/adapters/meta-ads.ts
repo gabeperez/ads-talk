@@ -12,10 +12,13 @@ import {
 } from "../store.ts";
 import {
   extractMetaConversions,
+  extractMetaFunnel,
   fromMetaMinorUnits,
+  isMetaInsightsTooHeavy,
   META_GRAPH_BASE,
   type MetaAction,
   metaActId,
+  metaAsyncInsights,
   metaGetAll,
   sumActionType,
 } from "./meta-graph.ts";
@@ -79,6 +82,21 @@ function insightsUrl(actId: string, params: Record<string, string>): string {
   return url.toString();
 }
 
+// Large accounts time out on synchronous insights queries; retry those as an async job.
+async function fetchInsights(
+  actId: string,
+  params: Record<string, string>,
+  token: string,
+  maxPages = 40,
+): Promise<{ rows: MetaInsightRow[]; pages: unknown[] }> {
+  try {
+    return await metaGetAll<MetaInsightRow>(insightsUrl(actId, params), token, maxPages);
+  } catch (err) {
+    if (!isMetaInsightsTooHeavy(err)) throw err;
+    return metaAsyncInsights<MetaInsightRow>(actId, params, token);
+  }
+}
+
 export const metaAdsAdapter: ChannelAdapter = {
   channel: "meta_ads",
   platform: "Meta",
@@ -139,6 +157,7 @@ export const metaAdsAdapter: ChannelAdapter = {
       "impressions",
       "reach",
       "clicks",
+      "inline_link_clicks",
       "frequency",
       "actions",
       "action_values",
@@ -150,14 +169,15 @@ export const metaAdsAdapter: ChannelAdapter = {
     const raw: unknown[] = [];
 
     for (const range of chunkDateRange(ctx.startDate, ctx.endDate, 7)) {
-      const { rows, pages } = await metaGetAll<MetaInsightRow>(
-        insightsUrl(actId, {
+      const { rows, pages } = await fetchInsights(
+        actId,
+        {
           level: "ad",
           time_increment: "1",
           fields,
           time_range: JSON.stringify({ since: range.start, until: range.end }),
           limit: "500",
-        }),
+        },
         token,
       );
       raw.push(...pages);
@@ -205,6 +225,7 @@ export const metaAdsAdapter: ChannelAdapter = {
           videoThruplays: (row.video_thruplay_watched_actions ?? []).reduce((s, a) => s + (Number(a.value) || 0), 0),
           conversions,
           revenue,
+          ...extractMetaFunnel(row.actions, row.inline_link_clicks),
         });
       }
     }
@@ -264,15 +285,16 @@ export const metaAdsAdapter: ChannelAdapter = {
       { breakdowns: "country", type: "geo", value: (r) => r.country ?? "unknown" },
     ];
     for (const spec of specs) {
-      const { rows } = await metaGetAll<MetaInsightRow>(
-        insightsUrl(actId, {
+      const { rows } = await fetchInsights(
+        actId,
+        {
           level: "account",
           time_increment: "1",
           breakdowns: spec.breakdowns,
           fields: "date_start,spend,impressions,clicks,frequency,actions,action_values",
           time_range: JSON.stringify({ since: ctx.startDate, until: ctx.endDate }),
           limit: "500",
-        }),
+        },
         token,
         10,
       );

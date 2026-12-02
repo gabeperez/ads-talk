@@ -32,6 +32,14 @@ export interface MetricInput {
   organicSaves?: number;
   sessions?: number;
   frequency?: number;
+  // Funnel steps (0 when the platform does not report them).
+  linkClicks?: number;
+  landingPageViews?: number;
+  addToCart?: number;
+  checkouts?: number;
+  purchases?: number;
+  leads?: number;
+  registrations?: number;
   // Set by upsertMetrics after FX conversion; adapters leave these empty.
   nativeCurrency?: string;
   nativeSpend?: number;
@@ -59,6 +67,13 @@ const METRIC_UPDATE_COLS = [
   "organic_saves",
   "sessions",
   "frequency",
+  "link_clicks",
+  "landing_page_views",
+  "add_to_cart",
+  "checkouts",
+  "purchases",
+  "leads",
+  "registrations",
 ];
 
 const num = (v: unknown): number => {
@@ -106,6 +121,13 @@ export function toMetricRow(m: MetricInput): Record<string, unknown> {
     organic_saves: Math.round(num(m.organicSaves)),
     sessions: Math.round(num(m.sessions)),
     frequency: num(m.frequency),
+    link_clicks: Math.round(num(m.linkClicks)),
+    landing_page_views: Math.round(num(m.landingPageViews)),
+    add_to_cart: num(m.addToCart),
+    checkouts: num(m.checkouts),
+    purchases: num(m.purchases),
+    leads: num(m.leads),
+    registrations: num(m.registrations),
     native_currency: m.nativeCurrency ?? m.currency,
     native_spend: m.nativeSpend ?? num(m.spend),
     native_revenue: m.nativeRevenue ?? num(m.revenue),
@@ -131,6 +153,13 @@ export function mergeMetricInputs(inputs: MetricInput[]): MetricInput[] {
     "organicShares",
     "organicSaves",
     "sessions",
+    "linkClicks",
+    "landingPageViews",
+    "addToCart",
+    "checkouts",
+    "purchases",
+    "leads",
+    "registrations",
   ];
   for (const m of inputs) {
     const key = metricRowKey(m);

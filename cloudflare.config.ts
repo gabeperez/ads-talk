@@ -50,6 +50,15 @@ export default defineConfig({
       MASTER_KEK_VERSION: bindings.text("v1"),
       MASTER_KEK_V1: bindings.secret(),
       SESSION_SECRET: bindings.secret(),
+      // Declared secrets are required at deploy. TikTok, LinkedIn and Turnstile keys stay
+      // undeclared so a deploy works before those apps are approved.
+      GOOGLE_CLIENT_ID: bindings.secret(),
+      GOOGLE_CLIENT_SECRET: bindings.secret(),
+      META_APP_ID: bindings.secret(),
+      META_APP_SECRET: bindings.secret(),
+      // Comma list from instagram_basic, instagram_manage_insights, pages_manage_ads. Add each
+      // only after the matching use case is enabled on the Meta app.
+      META_OPTIONAL_SCOPES: bindings.text(process.env.META_OPTIONAL_SCOPES || ""),
       // Transactional email via Cloudflare Email Service. The sender domain must be onboarded
       // (Compute > Email Service > Email Sending). Mail is skipped while EMAIL_FROM is empty.
       EMAIL: bindings.sendEmail(

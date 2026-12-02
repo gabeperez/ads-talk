@@ -220,6 +220,8 @@ export const linkedinAdsAdapter: ChannelAdapter = {
           videoThruplays: Number(el.videoCompletions || 0),
           conversions: Number(el.externalWebsiteConversions || 0) + Number(el.oneClickLeads || 0),
           revenue: Number(el.conversionValueInLocalCurrency || 0),
+          linkClicks: Number(el.landingPageClicks || 0),
+          leads: Number(el.oneClickLeads || 0),
         });
       }
     }

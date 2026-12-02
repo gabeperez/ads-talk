@@ -135,11 +135,7 @@ export async function handlePlatformOAuthStart(c: Context<{ Bindings: EnvBinding
     url.searchParams.set("redirect_uri", callbackUrl);
     url.searchParams.set("state", rawState);
     url.searchParams.set("response_type", "code");
-    url.searchParams.set(
-      "scope",
-      // pages_manage_ads lets launched ads run as the selected Page.
-      "ads_read,ads_management,business_management,pages_show_list,pages_read_engagement,pages_manage_ads,instagram_basic,instagram_manage_insights",
-    );
+    url.searchParams.set("scope", metaOAuthScopes(c.env).join(","));
     authorizeUrl = url.toString();
   } else if (provider === "google") {
     if (!c.env.GOOGLE_CLIENT_ID || !c.env.GOOGLE_CLIENT_SECRET) {
@@ -221,6 +217,15 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
       `${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=100`,
       accessToken,
       10,
+    ).catch(() =>
+      // The instagram_business_account field errors when the Instagram permissions were
+      // not granted; Pages alone still work.
+      metaGetAll<{
+        id: string;
+        name?: string;
+        access_token?: string;
+        instagram_business_account?: { id: string; username?: string; name?: string };
+      }>(`${META_GRAPH_BASE}/me/accounts?fields=id,name,access_token&limit=100`, accessToken, 10),
     );
     for (const page of rows) {
       discovered.push({
@@ -246,6 +251,20 @@ async function discoverMetaAccounts(accessToken: string): Promise<DiscoveredAcco
   }
 
   return discovered;
+}
+
+// Base scopes work for any app with the Marketing API use case. The others need extra use
+// cases on the Meta app (Instagram, Page ads); asking for a scope the app has not added makes
+// the whole login fail with "Invalid Scopes", so they are opt-in via META_OPTIONAL_SCOPES.
+const META_BASE_SCOPES = ["ads_read", "ads_management", "business_management", "pages_show_list", "pages_read_engagement"];
+const META_OPTIONAL_SCOPES = new Set(["instagram_basic", "instagram_manage_insights", "pages_manage_ads"]);
+
+export function metaOAuthScopes(env: { META_OPTIONAL_SCOPES?: string }): string[] {
+  const extra = (env.META_OPTIONAL_SCOPES || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => META_OPTIONAL_SCOPES.has(s));
+  return [...new Set([...META_BASE_SCOPES, ...extra])];
 }
 
 async function metaIdentity(accessToken: string): Promise<{ userId?: string; grantedScopes: string[] }> {
@@ -830,14 +849,14 @@ export async function handleConfirmPendingOAuthSelection(c: Context<{ Bindings: 
   // Delete pending selection immediately after confirmation
   await c.env.DB.prepare(`DELETE FROM platform_oauth_pending WHERE id = ?`).bind(row.id).run();
 
-  // Kick off a 30-day backfill for each new connection so dashboards fill right away.
+  // Kick off a 365-day backfill for each new connection so dashboards fill right away.
   for (const connectionId of createdIds) {
     await startConnectionSync({
       env: c.env,
       workspaceId: wdb.workspaceId,
       connectionId,
       trigger: "backfill",
-      startDate: isoDaysAgo(30),
+      startDate: isoDaysAgo(364),
       endDate: new Date().toISOString().slice(0, 10),
       waitUntil: (p) => c.executionCtx.waitUntil(p),
     });

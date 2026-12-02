@@ -112,6 +112,7 @@ export interface EnvBindings {
   TURNSTILE_SECRET_KEY?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
+  META_OPTIONAL_SCOPES?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_ADS_DEVELOPER_TOKEN?: string;

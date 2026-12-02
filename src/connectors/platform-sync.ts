@@ -139,12 +139,24 @@ export async function syncConnection(params: {
 // waiting on the user to reconnect.
 export async function listSyncableConnections(
   db: D1Database,
-): Promise<Array<{ id: string; workspace_id: string; channel: ChannelId }>> {
+): Promise<Array<{ id: string; workspace_id: string; channel: ChannelId; metadata_json: string }>> {
   const rows = await db
     .prepare(
-      `SELECT id, workspace_id, channel FROM connections
+      `SELECT id, workspace_id, channel, metadata_json FROM connections
        WHERE encrypted_read_credentials IS NOT NULL AND status IN ('connected', 'error')`,
     )
-    .all<{ id: string; workspace_id: string; channel: ChannelId }>();
+    .all<{ id: string; workspace_id: string; channel: ChannelId; metadata_json: string }>();
   return (rows.results ?? []).filter((r) => hasLiveSync(r.channel));
+}
+
+// Bumped when stored rows change shape. Connections below it get one full re-pull.
+export const SYNC_ENGINE_VERSION = 2;
+
+export function needsEngineBackfill(metadataJson: string | null): boolean {
+  try {
+    const meta = JSON.parse(metadataJson || "{}") as { syncEngine?: number };
+    return (meta.syncEngine ?? 1) < SYNC_ENGINE_VERSION;
+  } catch {
+    return true;
+  }
 }

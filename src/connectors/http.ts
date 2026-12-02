@@ -19,10 +19,12 @@ export class PlatformRateLimitError extends Error {
 
 export class PlatformApiError extends Error {
   readonly status: number;
-  constructor(platform: string, status: number, message: string) {
+  readonly code?: number;
+  constructor(platform: string, status: number, message: string, code?: number) {
     super(`${platform}: ${message} (HTTP ${status})`);
     this.name = "PlatformApiError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -98,5 +100,5 @@ export async function fetchJson<T>(
   if (res.status === 403 && /token|auth|permission|scope/i.test(message)) {
     throw new PlatformAuthError(platform, message);
   }
-  throw new PlatformApiError(platform, res.status, message);
+  throw new PlatformApiError(platform, res.status, message, code);
 }

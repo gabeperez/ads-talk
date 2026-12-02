@@ -89,8 +89,9 @@ import {
   handlePlatformOAuthCallback,
   handlePlatformOAuthStart,
 } from "./platform-oauth.ts";
-import { dispatchScheduledSyncs, isoDaysAgo, startConnectionSync } from "./sync-dispatch.ts";
+import { dispatchScheduledSyncs, isoDaysAgo, loadLatestSyncRuns, startConnectionSync } from "./sync-dispatch.ts";
 import { SyncWorkflow } from "./sync-workflow.ts";
+import { buildCampaignDetail, buildReport, daysInclusive } from "../core/report.ts";
 import { WorkspaceAgent } from "./workspace-agent.ts";
 
 export { SyncWorkflow, WorkspaceAgent };
@@ -1046,31 +1047,7 @@ app.get("/api/w/:wsId/connections", async (c) => {
     `SELECT id, channel, auth_mode, status, account_id, account_name, last_synced_at, last_error, created_at
      FROM connections WHERE workspace_id = ? ORDER BY created_at DESC`,
   );
-  const latestRuns = await wdb.all<{
-    connection_id: string;
-    status: string;
-    error: string | null;
-    created_at: string;
-    finished_at: string | null;
-  }>(
-    `SELECT r.connection_id, r.status, r.error, r.created_at, r.finished_at
-     FROM sync_runs r
-     WHERE r.workspace_id = ? AND r.created_at = (
-       SELECT MAX(r2.created_at) FROM sync_runs r2
-       WHERE r2.workspace_id = r.workspace_id AND r2.connection_id = r.connection_id
-     )`,
-  );
-  // A run still "queued"/"running" after 30 minutes was lost (e.g. the instance was evicted);
-  // report it as failed so the UI does not keep the Sync button disabled forever.
-  const staleBefore = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-  const runByConn = new Map(
-    latestRuns.map((r) => [
-      r.connection_id,
-      (r.status === "queued" || r.status === "running") && r.created_at < staleBefore
-        ? { ...r, status: "failed", error: "Sync did not finish. Try again." }
-        : r,
-    ]),
-  );
+  const runByConn = await loadLatestSyncRuns(wdb);
   return c.json({
     connections: rows.map((r) => ({
       ...r,
@@ -1164,10 +1141,11 @@ app.post("/api/w/:wsId/connections/:connId/sync", async (c) => {
     .object({
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      days: z.number().int().min(1).max(365).optional(),
     })
     .parse(await c.req.json().catch(() => ({})));
   const endDate = body.endDate || new Date().toISOString().slice(0, 10);
-  const startDate = body.startDate || isoDaysAgo(30);
+  const startDate = body.startDate || isoDaysAgo((body.days ?? 30) - 1);
   if (startDate > endDate) return c.json({ error: "startDate must be on or before endDate" }, 400);
   const spanDays = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
   if (spanDays > 400) return c.json({ error: "Sync window is limited to 400 days per run" }, 400);
@@ -1204,6 +1182,63 @@ app.get("/api/w/:wsId/connections/:connId/sync-runs", async (c) => {
     c.req.param("connId"),
   );
   return c.json({ runs });
+});
+
+// Starts one durable sync per connection (all live-sync connections, or the ones listed)
+// and returns immediately. Poll GET /sync-status for progress.
+app.post("/api/w/:wsId/sync-all", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("editor");
+  const body = z
+    .object({
+      days: z.number().int().min(1).max(365).optional(),
+      connectionIds: z.array(z.string()).max(200).optional(),
+    })
+    .parse(await c.req.json().catch(() => ({})));
+  const endDate = new Date().toISOString().slice(0, 10);
+  const startDate = isoDaysAgo((body.days ?? 365) - 1);
+
+  const conns = await wdb.all<{ id: string; channel: ChannelId; status: string; has_creds: number }>(
+    `SELECT id, channel, status, encrypted_read_credentials IS NOT NULL AS has_creds
+     FROM connections WHERE workspace_id = ?`,
+  );
+  const wanted = body.connectionIds?.length ? new Set(body.connectionIds) : null;
+  const targets = conns.filter(
+    (cn) => (!wanted || wanted.has(cn.id)) && hasLiveSync(cn.channel) && cn.has_creds && cn.status !== "needs_reauth",
+  );
+  const skipped = conns
+    .filter((cn) => (!wanted || wanted.has(cn.id)) && !targets.includes(cn))
+    .map((cn) => ({
+      connectionId: cn.id,
+      reason: !hasLiveSync(cn.channel)
+        ? "CSV only"
+        : cn.status === "needs_reauth"
+          ? "Needs reconnect"
+          : "No stored credentials",
+    }));
+
+  const started: Array<{ connectionId: string; syncRunId: string; reused: boolean }> = [];
+  for (const cn of targets) {
+    const run = await startConnectionSync({
+      env: c.env,
+      workspaceId: wdb.workspaceId,
+      connectionId: cn.id,
+      trigger: body.days && body.days > 30 ? "backfill" : "manual",
+      startDate,
+      endDate,
+      waitUntil: (p) => c.executionCtx.waitUntil(p),
+    });
+    started.push({ connectionId: cn.id, syncRunId: run.syncRunId, reused: run.mode === "existing" });
+  }
+  return c.json({ startDate, endDate, started, skipped }, 202);
+});
+
+// Latest sync run per connection, for progress polling.
+app.get("/api/w/:wsId/sync-status", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  const runs = [...(await loadLatestSyncRuns(wdb)).values()];
+  const active = runs.filter((r) => r.status === "queued" || r.status === "running").length;
+  return c.json({ active, runs });
 });
 
 app.post("/api/w/:wsId/ingest/csv", async (c) => {
@@ -1352,7 +1387,16 @@ app.get("/api/w/:wsId/media/:key{.*}", async (c) => {
 // ---------------------------------------------------------------------------
 function resolveDateWindow(c: { req: { query: (k: string) => string | undefined } }) {
   const endDate = c.req.query("endDate") || new Date().toISOString().slice(0, 10);
-  const days = Number(c.req.query("days") || 30);
+  const rawDays = c.req.query("days") || "30";
+  if (rawDays === "ytd") {
+    const startDate = `${endDate.slice(0, 4)}-01-01`;
+    const diffDays = Math.max(
+      1,
+      Math.round((new Date(`${endDate}T00:00:00Z`).getTime() - new Date(`${startDate}T00:00:00Z`).getTime()) / 86_400_000) + 1,
+    );
+    return { startDate, endDate, days: diffDays };
+  }
+  const days = Math.min(365, Math.max(1, Number(rawDays) || 30));
   const startDate =
     c.req.query("startDate") ||
     new Date(new Date(`${endDate}T00:00:00Z`).getTime() - (days - 1) * 86_400_000)
@@ -1361,16 +1405,130 @@ function resolveDateWindow(c: { req: { query: (k: string) => string | undefined 
   return { startDate, endDate, days };
 }
 
+// ---------------------------------------------------------------------------
+// Report: everything the Overview dashboard shows for the selected accounts/campaigns.
+// ---------------------------------------------------------------------------
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const csvList = z
+  .string()
+  .optional()
+  .transform((v) =>
+    (v ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 500),
+  );
+const ReportQuerySchema = z
+  .object({
+    startDate: isoDate.optional(),
+    endDate: isoDate.optional(),
+    compare: z.enum(["previous", "none"]).default("previous"),
+    accountIds: csvList,
+    campaignIds: csvList,
+    channels: csvList,
+  })
+  .transform((q) => {
+    const endDate = q.endDate ?? new Date().toISOString().slice(0, 10);
+    const startDate = q.startDate ?? isoDaysAgo(29, new Date(`${endDate}T00:00:00Z`));
+    return { ...q, startDate, endDate };
+  })
+  .refine((q) => q.startDate <= q.endDate, { message: "startDate must be on or before endDate" })
+  .refine((q) => daysInclusive(q.startDate, q.endDate) <= 400, { message: "Date range is limited to 400 days" });
+
+function parseReportQuery(c: { req: { query: (k: string) => string | undefined } }) {
+  return ReportQuerySchema.parse({
+    startDate: c.req.query("startDate"),
+    endDate: c.req.query("endDate"),
+    compare: c.req.query("compare"),
+    accountIds: c.req.query("accountIds"),
+    campaignIds: c.req.query("campaignIds"),
+    channels: c.req.query("channels"),
+  });
+}
+
+app.get("/api/w/:wsId/report", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("viewer");
+  const q = parseReportQuery(c);
+  const report = await buildReport(wdb, q, {
+    loadLatestSyncRuns,
+    hasLiveSync: (ch) => hasLiveSync(ch as ChannelId),
+  });
+  return c.json(report);
+});
+
+app.get("/api/w/:wsId/report/campaigns/:campaignId", async (c) => {
+  const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
+  wdb.requireRole("viewer");
+  const q = parseReportQuery(c);
+  const detail = await buildCampaignDetail(wdb, c.req.param("campaignId"), q);
+  if (!detail) throw new NotFoundError("Campaign not found");
+  return c.json(detail);
+});
+
 app.get("/api/w/:wsId/overview", async (c) => {
   const { wdb } = await openWorkspaceForUser(c, c.req.param("wsId"));
   const { startDate, endDate } = resolveDateWindow(c);
+  const rawAccountIds = c.req.query("accountIds") || c.req.query("accountId") || "";
+  const accountIds = rawAccountIds
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const accountFilter = accountIds.length > 0 ? { accountIds } : {};
 
-  const [byDate, byChannel, topCreatives, fatigued] = await Promise.all([
-    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "date", limit: 90 }),
-    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "channel", limit: 20 }),
+  const [connections, byAccount, byDate, byChannel, byCampaign, topCreatives, fatigued] = await Promise.all([
+    wdb.all<{
+      id: string;
+      channel: string;
+      account_id: string;
+      account_name: string;
+      status: string;
+      last_synced_at: string | null;
+      last_error: string | null;
+    }>(
+      `SELECT id, channel, account_id, account_name, status, last_synced_at, last_error
+       FROM connections WHERE workspace_id = ? ORDER BY created_at ASC`,
+    ),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "account", limit: 50 }),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "date", limit: 366, ...accountFilter }),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "channel", limit: 20, ...accountFilter }),
+    querySemanticMetrics(wdb, { startDate, endDate, groupBy: "campaign", limit: 50, ...accountFilter }),
     getTopCreatives(wdb, { startDate, endDate, sourceType: "all", sortBy: "spend", limit: 12 }),
     detectThreeDayFatigue(wdb, endDate),
   ]);
+
+  const metricsByAccount = new Map(byAccount.rows.map((r) => [r.key, r]));
+  const runByConn = await loadLatestSyncRuns(wdb);
+  const accounts = connections.map((conn) => {
+    const agg = metricsByAccount.get(conn.account_id);
+    const run = runByConn.get(conn.id);
+    return {
+      connectionId: conn.id,
+      liveSync: hasLiveSync(conn.channel as ChannelId),
+      syncStatus: run?.status ?? null,
+      syncProgress: run?.progress ?? null,
+      channel: conn.channel,
+      accountId: conn.account_id,
+      accountName: conn.account_name,
+      status: conn.status,
+      lastSyncedAt: conn.last_synced_at,
+      lastError: conn.last_error,
+      currency: agg?.currency || byDate.currency,
+      metrics: agg?.metrics || {
+        spend: 0,
+        impressions: 0,
+        reach: 0,
+        clicks: 0,
+        conversions: 0,
+        revenue: 0,
+        sessions: 0,
+        roas: 0,
+        cpa: 0,
+        ctr: 0,
+      },
+    };
+  });
 
   const pendingApprovals = await wdb.first<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM campaign_plans WHERE workspace_id = ? AND status = 'pending_approval'`,
@@ -1380,9 +1538,12 @@ app.get("/api/w/:wsId/overview", async (c) => {
     dateRange: { startDate, endDate },
     currency: byDate.currency,
     attributionWindow: byDate.attributionWindow,
+    selectedAccountIds: accountIds,
+    accounts,
     totals: byDate.totals,
     trend: byDate.rows,
     byChannel: byChannel.rows,
+    byCampaign: byCampaign.rows,
     boostCandidates: topCreatives.filter((item) => item.boostCandidate).slice(0, 5),
     fatigueWatch: fatigued,
     pendingApprovalCount: Number(pendingApprovals?.cnt || 0),
@@ -1534,6 +1695,21 @@ app.post("/api/w/:wsId/dashboards/generate", async (c) => {
 
   const spec = DashboardSpecSchema.parse(composeDashboardFromPrompt(body.prompt));
   if (body.title) spec.title = body.title;
+
+  // Auto-bind portfolio/account names mentioned in the prompt (e.g. "SCM", "HardMute")
+  const conns = await wdb.all<{ account_id: string; account_name: string }>(
+    `SELECT account_id, account_name FROM connections WHERE workspace_id = ?`,
+  );
+  const lowerPrompt = body.prompt.toLowerCase();
+  const matchedIds = conns
+    .filter((conn) => {
+      const name = conn.account_name.trim().toLowerCase();
+      return name.length >= 2 && lowerPrompt.includes(name);
+    })
+    .map((conn) => conn.account_id);
+  if (matchedIds.length > 0) {
+    spec.accountIds = matchedIds;
+  }
 
   const id = createId("dsh");
   await wdb.insert("dashboards", {

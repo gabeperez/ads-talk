@@ -62,10 +62,13 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
 export function formatMoney(amount: number, currency = "USD"): string {
   try {
+    // Small amounts keep the currency's own minor units (cents for USD, none for JPY).
+    const minor = new Intl.NumberFormat("en-US", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2;
     return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency,
-      maximumFractionDigits: amount >= 1000 ? 0 : 2,
+      minimumFractionDigits: amount >= 1000 ? 0 : minor,
+      maximumFractionDigits: amount >= 1000 ? 0 : minor,
     }).format(amount);
   } catch {
     return `${currency} ${amount.toFixed(2)}`;

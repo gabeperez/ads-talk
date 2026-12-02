@@ -1,4 +1,4 @@
-import { fetchJson } from "../http.ts";
+import { fetchJson, PlatformApiError } from "../http.ts";
 import {
   type BreakdownInput,
   chunkDateRange,
@@ -150,6 +150,62 @@ export const REPORT_METRICS = [
   "video_views_p100",
 ];
 
+// Website funnel events, requested in a separate report so an unsupported name can never
+// break the main sync (TikTok rejects a whole report over one unknown metric). Names
+// accepted by the account are remembered on the connection.
+export const TIKTOK_FUNNEL_METRICS: Record<string, "purchases" | "checkouts" | "addToCart"> = {
+  complete_payment: "purchases",
+  initiate_checkout: "checkouts",
+  web_event_add_to_cart: "addToCart",
+};
+
+async function fetchTikTokFunnel(
+  ctx: AdapterContext,
+  token: string,
+  advertiserId: string,
+  range: { start: string; end: string },
+  names: string[],
+): Promise<ReportRow[]> {
+  return tiktokGetAll<ReportRow>(
+    "report/integrated/get/",
+    {
+      advertiser_id: advertiserId,
+      service_type: "AUCTION",
+      report_type: "BASIC",
+      data_level: "AUCTION_AD",
+      dimensions: ["ad_id", "stat_time_day"],
+      metrics: names,
+      start_date: range.start,
+      end_date: range.end,
+    },
+    token,
+    REPORT_PAGE_SIZE,
+  );
+}
+
+// Returns the funnel names this advertiser accepts, probing one at a time the first time.
+async function acceptedFunnelMetrics(
+  ctx: AdapterContext,
+  token: string,
+  advertiserId: string,
+  probeRange: { start: string; end: string },
+): Promise<string[]> {
+  const saved = ctx.connection.metadata.tiktokFunnelMetrics;
+  if (Array.isArray(saved)) return saved.filter((n): n is string => typeof n === "string" && n in TIKTOK_FUNNEL_METRICS);
+  const accepted: string[] = [];
+  for (const name of Object.keys(TIKTOK_FUNNEL_METRICS)) {
+    try {
+      await fetchTikTokFunnel(ctx, token, advertiserId, probeRange, [name]);
+      accepted.push(name);
+    } catch (err) {
+      if (!(err instanceof PlatformApiError)) throw err;
+    }
+  }
+  ctx.connection.metadata = { ...ctx.connection.metadata, tiktokFunnelMetrics: accepted };
+  await ctx.wdb.updateById("connections", ctx.connection.id, { metadata_json: JSON.stringify(ctx.connection.metadata) });
+  return accepted;
+}
+
 export const tiktokAdsAdapter: ChannelAdapter = {
   channel: "tiktok_ads",
   platform: PLATFORM,
@@ -206,6 +262,7 @@ export const tiktokAdsAdapter: ChannelAdapter = {
 
     // 2. Ad-level daily report, chunked to TikTok's max span and fully paginated.
     const metrics: MetricInput[] = [];
+    const byKey = new Map<string, MetricInput>(); // "adId|date" -> row, for the funnel merge
     const raw: unknown[] = [];
     const reportedAdIds = new Set<string>();
     for (const range of chunkDateRange(ctx.startDate, ctx.endDate, TIKTOK_MAX_SPAN_DAYS)) {
@@ -285,12 +342,39 @@ export const tiktokAdsAdapter: ChannelAdapter = {
           impressions: n(m.impressions),
           reach: n(m.reach),
           clicks: n(m.clicks),
+          // TikTok "clicks" are clicks to the ad's destination.
+          linkClicks: n(m.clicks),
           frequency: n(m.frequency),
           video3sViews: n(m.video_watched_2s),
           videoThruplays: n(m.video_views_p100),
           conversions: n(m.conversion),
           revenue: n(m.total_complete_payment_rate),
         });
+        byKey.set(`${adId}|${date}`, metrics[metrics.length - 1]!);
+      }
+    }
+    // 2b. Website funnel events, merged onto the rows above by ad and day.
+    const ranges = chunkDateRange(ctx.startDate, ctx.endDate, TIKTOK_MAX_SPAN_DAYS);
+    if (metrics.length > 0 && ranges.length > 0) {
+      const names = await acceptedFunnelMetrics(ctx, token, advertiserId, ranges[ranges.length - 1]!);
+      if (names.length > 0) {
+        for (const range of ranges) {
+          let rows: ReportRow[] = [];
+          try {
+            rows = await fetchTikTokFunnel(ctx, token, advertiserId, range, names);
+          } catch (err) {
+            if (!(err instanceof PlatformApiError)) throw err;
+            continue;
+          }
+          for (const r of rows) {
+            const target = byKey.get(`${r.dimensions.ad_id}|${(r.dimensions.stat_time_day || "").slice(0, 10)}`);
+            if (!target) continue;
+            for (const name of names) {
+              const field = TIKTOK_FUNNEL_METRICS[name]!;
+              target[field] = (target[field] ?? 0) + n(r.metrics[name]);
+            }
+          }
+        }
       }
     }
     const rowsUpserted = await upsertMetrics(ctx.wdb, metrics);

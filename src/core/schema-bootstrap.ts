@@ -5,6 +5,9 @@ import migration0004 from "../../migrations/0004_mcp_oauth_hardening.sql?raw";
 import migration0005 from "../../migrations/0005_campaign_execution.sql?raw";
 import migration0006 from "../../migrations/0006_account_lifecycle.sql?raw";
 import migration0007 from "../../migrations/0007_fx_native_currency.sql?raw";
+import migration0008 from "../../migrations/0008_sync_progress.sql?raw";
+import migration0009 from "../../migrations/0009_retire_legacy_sync_rows.sql?raw";
+import migration0010 from "../../migrations/0010_funnel_metrics.sql?raw";
 
 // Ordered list of every migration. New migrations must be appended here as well as
 // placed in /migrations for `cf d1 migrations apply`.
@@ -16,6 +19,9 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   { name: "0005_campaign_execution.sql", sql: migration0005 },
   { name: "0006_account_lifecycle.sql", sql: migration0006 },
   { name: "0007_fx_native_currency.sql", sql: migration0007 },
+  { name: "0008_sync_progress.sql", sql: migration0008 },
+  { name: "0009_retire_legacy_sync_rows.sql", sql: migration0009 },
+  { name: "0010_funnel_metrics.sql", sql: migration0010 },
 ];
 
 let bootstrapped = false;

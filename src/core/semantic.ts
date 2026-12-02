@@ -9,10 +9,11 @@ export const MetricQuerySchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   channels: z.array(z.string()).optional(),
+  accountIds: z.array(z.string()).optional(),
   sourceTypes: z.array(z.enum(["paid", "organic", "web", "revenue"])).optional(),
-  groupBy: z.enum(["date", "channel", "campaign", "creative", "source_type", "none"]).default("date"),
+  groupBy: z.enum(["date", "channel", "account", "campaign", "creative", "source_type", "none"]).default("date"),
   attributionWindow: z.string().optional(),
-  limit: z.number().int().min(1).max(200).default(60),
+  limit: z.number().int().min(1).max(366).default(60),
 });
 
 export type MetricQueryInput = z.infer<typeof MetricQuerySchema>;
@@ -110,6 +111,10 @@ export async function querySemanticMetrics(wdb: WorkspaceDB, input: MetricQueryI
     clauses.push(`dm.channel IN (${parsed.channels.map(() => "?").join(", ")})`);
     params.push(...parsed.channels);
   }
+  if (parsed.accountIds && parsed.accountIds.length > 0) {
+    clauses.push(`dm.account_id IN (${parsed.accountIds.map(() => "?").join(", ")})`);
+    params.push(...parsed.accountIds);
+  }
   if (parsed.sourceTypes && parsed.sourceTypes.length > 0) {
     clauses.push(`dm.source_type IN (${parsed.sourceTypes.map(() => "?").join(", ")})`);
     params.push(...parsed.sourceTypes);
@@ -134,6 +139,12 @@ export async function querySemanticMetrics(wdb: WorkspaceDB, input: MetricQueryI
       selectGroup = `dm.channel AS group_key, dm.channel AS group_label`;
       groupClause = "GROUP BY dm.channel";
       break;
+    case "account":
+      joinClause = "LEFT JOIN connections cn ON cn.account_id = dm.account_id AND cn.channel = dm.channel AND cn.workspace_id = dm.workspace_id";
+      selectGroup = `COALESCE(dm.account_id, 'unassigned') AS group_key, COALESCE(cn.account_name, dm.account_id, dm.channel) AS group_label`;
+      groupClause = "GROUP BY group_key, group_label";
+      orderClause = "ORDER BY spend DESC, impressions DESC, sessions DESC";
+      break;
     case "source_type":
       selectGroup = `dm.source_type AS group_key, dm.source_type AS group_label`;
       groupClause = "GROUP BY dm.source_type";
@@ -142,6 +153,7 @@ export async function querySemanticMetrics(wdb: WorkspaceDB, input: MetricQueryI
       joinClause = "LEFT JOIN campaigns c ON c.id = dm.campaign_id AND c.workspace_id = dm.workspace_id";
       selectGroup = `COALESCE(dm.campaign_id, 'unattributed') AS group_key, COALESCE(c.name, dm.channel || ' (Unassigned)') AS group_label`;
       groupClause = "GROUP BY group_key, group_label";
+      orderClause = "ORDER BY spend DESC, impressions DESC";
       break;
     case "creative":
       joinClause = "LEFT JOIN creative_assets ca ON ca.id = dm.creative_id AND ca.workspace_id = dm.workspace_id";
@@ -246,7 +258,7 @@ export async function querySemanticMetrics(wdb: WorkspaceDB, input: MetricQueryI
   return {
     workspaceId: wdb.workspaceId,
     currency: ws.currency,
-    attributionWindow: parsed.attributionWindow ?? "7d_click_1d_view",
+    attributionWindow: parsed.attributionWindow ?? "platform default",
     dateRange: { startDate: parsed.startDate, endDate: parsed.endDate },
     groupBy: parsed.groupBy,
     semanticQuery: {

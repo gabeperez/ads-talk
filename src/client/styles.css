@@ -257,3 +257,29 @@
     padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
   }
 }
+
+/* Report "Export PDF" uses window.print(): drop app chrome and controls, keep sections whole. */
+@media print {
+  aside[aria-label="Workspace navigation"],
+  nav,
+  header:has(+ main),
+  .no-print {
+    display: none !important;
+  }
+  html,
+  body {
+    background: #ffffff !important;
+  }
+  main {
+    max-width: none !important;
+    padding: 0 !important;
+  }
+  .report-section,
+  .studio-surface {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .report-page {
+    font-size: 12px;
+  }
+}

@@ -1,6 +1,7 @@
 import { createId } from "../core/crypto.ts";
 import type { ChannelId } from "../core/types.ts";
 import type { WorkspaceDB } from "../core/workspace-db.ts";
+import { SYNC_ENGINE_VERSION } from "./platform-sync.ts";
 
 // Creates or updates a connection keyed by (workspace, channel, account) and keeps its id
 // stable across reconnects, so sync history and plans keep pointing at the same row.
@@ -28,7 +29,7 @@ export async function saveConnection(
         account_name: input.accountName.trim(),
         encrypted_read_credentials: input.encryptedRead,
         encrypted_write_credentials: input.encryptedWrite,
-        metadata_json: JSON.stringify(input.metadata),
+        metadata_json: JSON.stringify({ ...input.metadata, syncEngine: SYNC_ENGINE_VERSION }),
         last_error: null,
       },
     ],

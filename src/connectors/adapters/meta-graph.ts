@@ -1,4 +1,4 @@
-import { fetchJson } from "../http.ts";
+import { fetchJson, PlatformApiError } from "../http.ts";
 
 // Single source of truth for the Meta Graph / Marketing API version.
 // v26.0 shipped 2026-07-29 (developers.facebook.com/docs/graph-api/changelog/version26.0).
@@ -34,6 +34,46 @@ export async function metaGetAll<T>(
     count++;
   }
   return { rows, pages };
+}
+
+// Meta answers a synchronous insights query that is too heavy with code 1 ("An unknown error
+// occurred"), 2, or a "reduce the amount of data" message, usually as HTTP 500.
+export function isMetaInsightsTooHeavy(err: unknown): boolean {
+  if (!(err instanceof PlatformApiError)) return false;
+  if (err.code === 1 || err.code === 2) return true;
+  return err.status >= 500 || /reduce the amount of data|unknown error/i.test(err.message);
+}
+
+const ASYNC_POLL_MS = 3_000;
+const ASYNC_MAX_POLLS = 100; // about 5 minutes, inside the Workflow step timeout
+
+// Runs an insights query as an async report job, the path Meta recommends for large
+// accounts and long ranges. Polls until done, then pages through the results.
+export async function metaAsyncInsights<T>(
+  actId: string,
+  params: Record<string, string>,
+  accessToken: string,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<{ rows: T[]; pages: Array<Paged<T>> }> {
+  const job = await metaPost<{ report_run_id?: string }>(`${actId}/insights`, accessToken, params);
+  const runId = job.report_run_id;
+  if (!runId) throw new PlatformApiError("Meta", 500, "Async insights job was not created");
+  for (let i = 0; i < ASYNC_MAX_POLLS; i++) {
+    const status = await fetchJson<{ async_status?: string; async_percent_completion?: number }>(
+      "Meta",
+      `${META_GRAPH_BASE}/${runId}?fields=async_status,async_percent_completion`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (status.async_status === "Job Completed") {
+      return metaGetAll<T>(`${META_GRAPH_BASE}/${runId}/insights?limit=500`, accessToken, 200);
+    }
+    if (status.async_status === "Job Failed" || status.async_status === "Job Skipped") {
+      throw new PlatformApiError("Meta", 500, `Async insights job ${status.async_status.toLowerCase()}`);
+    }
+    await sleep(ASYNC_POLL_MS);
+  }
+  // Thrown as a transient error so the Workflow step retries later.
+  throw new PlatformApiError("Meta", 503, "Async insights job did not finish in time");
 }
 
 export async function metaPost<T>(
@@ -77,6 +117,7 @@ const LEAD_TYPES = [
   "offsite_conversion.fb_pixel_lead",
   "onsite_conversion.lead",
 ];
+const REGISTRATION_TYPES = ["complete_registration", "offsite_conversion.fb_pixel_complete_registration"];
 
 function firstPresent(actions: MetaAction[], priority: string[]): number {
   for (const type of priority) {
@@ -101,8 +142,44 @@ export function extractMetaConversions(
     };
   }
   return {
-    conversions: firstPresent(acts, PURCHASE_TYPES) + firstPresent(acts, LEAD_TYPES),
+    conversions:
+      firstPresent(acts, PURCHASE_TYPES) + firstPresent(acts, LEAD_TYPES) + firstPresent(acts, REGISTRATION_TYPES),
     revenue: firstPresent(vals, PURCHASE_TYPES),
+  };
+}
+
+const ADD_TO_CART_TYPES = ["omni_add_to_cart", "add_to_cart", "offsite_conversion.fb_pixel_add_to_cart", "onsite_web_add_to_cart"];
+const CHECKOUT_TYPES = [
+  "omni_initiated_checkout",
+  "initiate_checkout",
+  "offsite_conversion.fb_pixel_initiate_checkout",
+  "onsite_web_initiate_checkout",
+];
+const LANDING_PAGE_VIEW_TYPES = ["landing_page_view", "omni_landing_page_view"];
+
+export interface MetaFunnel {
+  linkClicks: number;
+  landingPageViews: number;
+  addToCart: number;
+  checkouts: number;
+  purchases: number;
+  leads: number;
+  registrations: number;
+}
+
+// Funnel steps, each family counted once. linkClicks prefers inline_link_clicks and
+// falls back to the link_click action.
+export function extractMetaFunnel(actions: MetaAction[] | undefined, inlineLinkClicks?: string | number): MetaFunnel {
+  const acts = actions ?? [];
+  const inline = Number(inlineLinkClicks);
+  return {
+    linkClicks: Number.isFinite(inline) && inlineLinkClicks !== undefined ? inline : sumActionType(acts, "link_click"),
+    landingPageViews: firstPresent(acts, LANDING_PAGE_VIEW_TYPES),
+    addToCart: firstPresent(acts, ADD_TO_CART_TYPES),
+    checkouts: firstPresent(acts, CHECKOUT_TYPES),
+    purchases: firstPresent(acts, PURCHASE_TYPES),
+    leads: firstPresent(acts, LEAD_TYPES),
+    registrations: firstPresent(acts, REGISTRATION_TYPES),
   };
 }
 

@@ -192,6 +192,21 @@ export class WorkspaceDB {
       .run();
   }
 
+  async deleteMetricsRange(
+    channel: string,
+    accountId: string,
+    startDate: string,
+    endDate: string,
+  ): Promise<D1Result> {
+    return this.db
+      .prepare(
+        `DELETE FROM daily_metrics
+         WHERE workspace_id = ? AND channel = ? AND account_id = ? AND date >= ? AND date <= ?`,
+      )
+      .bind(this.ctx.workspaceId, channel, accountId, startDate, endDate)
+      .run();
+  }
+
   async getWorkspace() {
     const ws = await this.first<{
       id: string;

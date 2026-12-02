@@ -10,8 +10,9 @@ Cross-channel marketing reporting, creative performance, dashboards, and approva
 
 | Channel | Data | Campaign launch |
 |---|---|---|
-| Meta Ads | Live API sync (ad level, daily, placement/age/gender/country breakdowns) | Yes: created paused, activated in a second step |
-| Instagram, Facebook Pages | Live API sync (per post, lifetime totals) | No |
+| Meta Ads | Live API sync (ad level, daily, placement/age/gender/country breakdowns; 365-day backfill on connect, async report jobs for large accounts) | Yes: created paused, activated in a second step |
+| Facebook Pages | Live API sync (per post, lifetime totals) | No |
+| Instagram | Live API sync once the Instagram scopes are enabled (see Meta setup) | No |
 | Google Ads | Live API sync (ad level, daily, age/gender/country) | Draft only |
 | TikTok Ads | Live API sync (ad level, daily, age/gender/country) | Draft only |
 | LinkedIn Ads | Live API sync (creative level, daily) | Draft only |
@@ -27,7 +28,7 @@ Cross-channel marketing reporting, creative performance, dashboards, and approva
 | Workers + static assets | API, MCP server, React app |
 | D1 | All app data (`migrations/`) |
 | R2 | Raw API payloads, creative thumbnails, uploads (private, per-workspace prefix) |
-| Workflows (`SyncWorkflow`) | One durable, retried sync per connection |
+| Workflows (`SyncWorkflow`) | One durable sync per connection, one retried step per 31-day chunk (a 365-day backfill is ~12 steps) |
 | Cron triggers | Hourly sync dispatch (28-day re-pull at 18:00 UTC), daily fatigue alerts |
 | Durable Objects (`WorkspaceAgent`) | Per-workspace copilot history and alerts |
 | Email Service (`EMAIL`) | Verification, password reset, invites |
@@ -72,7 +73,8 @@ npm run dev                 # Vite + local Workers runtime; migrations apply on 
 
 Callback URLs are shown in Settings > Connections.
 
-- **Meta:** App Review for `ads_management`, `ads_read`, `business_management`, `pages_manage_ads`, `pages_read_engagement`, `pages_show_list`, `instagram_basic`, `instagram_manage_insights`, plus Business Verification. Data deletion callback: `/api/legal/meta-data-deletion`. Deauthorize callback: `/api/legal/meta-deauthorize`.
+- **Meta:** App Review for `ads_management`, `ads_read`, `business_management`, `pages_read_engagement`, `pages_show_list`, plus Business Verification. Data deletion callback: `/api/legal/meta-data-deletion`. Deauthorize callback: `/api/legal/meta-deauthorize`.
+  - Optional scopes are off by default, because Meta rejects the whole login with "Invalid Scopes" when the app lacks the matching use case. After adding the use case in the Meta app dashboard, list them in `META_OPTIONAL_SCOPES` (comma-separated): `instagram_basic,instagram_manage_insights` for Instagram sync, `pages_manage_ads` if Meta asks for it when launching ads as a Page.
 - **Google:** OAuth consent screen verification (Analytics, YouTube, and Google Ads scopes), and Google Ads API access of Explorer or Basic for the Cloud project.
 - **TikTok:** Marketing API developer app with ad account management and reporting permissions.
 - **LinkedIn:** Advertising API access with `r_ads` and `r_ads_reporting`.

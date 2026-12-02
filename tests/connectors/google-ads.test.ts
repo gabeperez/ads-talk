@@ -25,6 +25,18 @@ const adRow = (date: string, cost: string) => ({
 function streamRoute(u: URL, call: RecordedCall) {
   if (!u.pathname.endsWith("/googleAds:searchStream")) return undefined;
   const q = query(call);
+  if (q.includes("FROM ad_group_ad") && q.includes("segments.conversion_action_category")) {
+    const day = /BETWEEN '([\d-]+)'/.exec(q)![1]!;
+    return [
+      {
+        results: [
+          { adGroupAd: { ad: { id: "333" } }, segments: { date: day, conversionActionCategory: "PURCHASE" }, metrics: { conversions: 1.5 } },
+          { adGroupAd: { ad: { id: "333" } }, segments: { date: day, conversionActionCategory: "SUBMIT_LEAD_FORM" }, metrics: { conversions: 1 } },
+          { adGroupAd: { ad: { id: "333" } }, segments: { date: day, conversionActionCategory: "PAGE_VIEW" }, metrics: { conversions: 4 } },
+        ],
+      },
+    ];
+  }
   if (q.includes("FROM ad_group_ad")) {
     const day = /BETWEEN '([\d-]+)'/.exec(q)![1]!;
     return [{ results: [adRow(day, "12340000")], fieldMask: "metrics.costMicros" }, { results: [] }];
@@ -65,7 +77,9 @@ describe("Google Ads adapter", () => {
     });
     const result = await googleAdsAdapter.sync(ctx);
 
-    const adCalls = calls.filter((c) => c.body && query(c).includes("FROM ad_group_ad"));
+    const adCalls = calls.filter(
+      (c) => c.body && query(c).includes("FROM ad_group_ad") && !query(c).includes("conversion_action_category"),
+    );
     // 36 days split into 31-day chunks.
     expect(adCalls).toHaveLength(2);
     expect(query(adCalls[0]!)).toContain("BETWEEN '2026-10-01' AND '2026-10-31'");
@@ -92,6 +106,9 @@ describe("Google Ads adapter", () => {
       conversions: 2.5,
       revenue: 300.75,
       video_thruplays: 7,
+      link_clicks: 50,
+      purchases: 1.5,
+      leads: 1,
     });
     expect(wdb.tables.campaigns![0]).toMatchObject({ external_id: "111", name: "Brand Search", status: "ENABLED", currency: "JPY" });
     expect(wdb.tables.ad_groups![0]).toMatchObject({ external_id: "222", name: "Brand terms" });

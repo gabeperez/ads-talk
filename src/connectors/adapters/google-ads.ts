@@ -1,4 +1,4 @@
-import { fetchJson } from "../http.ts";
+import { fetchJson, PlatformApiError } from "../http.ts";
 import {
   type BreakdownInput,
   chunkDateRange,
@@ -103,6 +103,31 @@ export function accountCurrency(ctx: AdapterContext): string {
   return typeof c === "string" && c.length === 3 ? c : ctx.currency;
 }
 
+// Conversion action categories mapped onto funnel steps. Categories not listed (page
+// views, downloads, engagement, store visits, ...) stay in total conversions only.
+const GOOGLE_CATEGORY_FIELD: Record<string, "purchases" | "leads" | "registrations" | "addToCart" | "checkouts"> = {
+  PURCHASE: "purchases",
+  STORE_SALE: "purchases",
+  SUBSCRIBE_PAID: "purchases",
+  SUBMIT_LEAD_FORM: "leads",
+  IMPORTED_LEAD: "leads",
+  QUALIFIED_LEAD: "leads",
+  CONVERTED_LEAD: "leads",
+  PHONE_CALL_LEAD: "leads",
+  REQUEST_QUOTE: "leads",
+  BOOK_APPOINTMENT: "leads",
+  CONTACT: "leads",
+  SIGNUP: "registrations",
+  ADD_TO_CART: "addToCart",
+  BEGIN_CHECKOUT: "checkouts",
+};
+
+interface CategoryRow {
+  adGroupAd?: { ad?: { id?: string } };
+  segments?: { date?: string; conversionActionCategory?: string };
+  metrics?: { conversions?: number | string };
+}
+
 export const googleAdsAdapter: ChannelAdapter = {
   channel: "google_ads",
   platform: PLATFORM,
@@ -115,6 +140,7 @@ export const googleAdsAdapter: ChannelAdapter = {
     const currency = accountCurrency(ctx);
     const cache = new Map<string, string>();
     const metrics: MetricInput[] = [];
+    const byKey = new Map<string, MetricInput>(); // "adId|date" -> row, for the funnel merge
     const raw: unknown[] = [];
     // Only IMAGE_AD ads expose a direct image URL; other formats keep no thumbnail.
     const imageByAd = new Map<string, { url: string; name: string }>();
@@ -195,7 +221,30 @@ WHERE segments.date BETWEEN '${range.start}' AND '${range.end}'`;
           videoThruplays: Number(row.metrics?.videoTrueviewViews || 0),
           conversions: Number(row.metrics?.conversions || 0),
           revenue: Number(row.metrics?.conversionsValue || 0),
+          // Google ad clicks send people to the ad's final URL.
+          linkClicks: Number(row.metrics?.clicks || 0),
         });
+        if (ad?.id) byKey.set(`${ad.id}|${date}`, metrics[metrics.length - 1]!);
+      }
+
+      // Funnel split: conversions by conversion action category. Optional, so a failure
+      // here never loses the spend rows above.
+      try {
+        const { rows: catRows } = await googleAdsSearchStream<CategoryRow>(
+          customerId,
+          `SELECT ad_group_ad.ad.id, segments.date, segments.conversion_action_category, metrics.conversions
+FROM ad_group_ad
+WHERE segments.date BETWEEN '${range.start}' AND '${range.end}' AND metrics.conversions > 0`,
+          headers,
+        );
+        for (const c of catRows) {
+          const field = GOOGLE_CATEGORY_FIELD[c.segments?.conversionActionCategory ?? ""];
+          const target = byKey.get(`${c.adGroupAd?.ad?.id ?? ""}|${c.segments?.date ?? ""}`);
+          if (!field || !target) continue;
+          target[field] = (target[field] ?? 0) + Number(c.metrics?.conversions || 0);
+        }
+      } catch (err) {
+        if (!(err instanceof PlatformApiError)) throw err;
       }
     }
     const rowsUpserted = await upsertMetrics(ctx.wdb, metrics);
